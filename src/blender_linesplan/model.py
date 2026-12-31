@@ -1,3 +1,5 @@
+import copy
+
 import bpy
 
 from linesplan import Lines, load_lines_plan, save_lines_plan
@@ -37,6 +39,27 @@ class Model:
             curve_obj = bpy.data.objects.new(f"{curve.name}_Object", curve)
             scene.collection.objects.link(curve_obj)
 
+    def create_hull(self):
+        """Create closed mesh of the hull, e.g. for 3D printing"""
+        try:
+            from linesplan import Skin
+        except ImportError:
+            raise ValueError("Installed linesplan is too old. Please update")
+
+        frames = self.lines.frames
+        if not all(frame.splines for frame in frames):
+            # Fit a copy, because the fitted points shouldn't end up in a saved file
+            lines = copy.deepcopy(self.lines)
+            lines.fit_splines()
+            frames = lines.frames
+        vertices, faces = Skin(frames).get_mesh()
+        mesh = bpy.data.meshes.new(name="Hull")
+        mesh.from_pydata(vertices, [], faces)
+        mesh.update()
+        hull = bpy.data.objects.new("Hull", mesh)
+        bpy.context.scene.collection.objects.link(hull)
+        return hull
+
 
 def load_model(filename):
     models.append(Model(filename))
@@ -45,3 +68,9 @@ def load_model(filename):
 def save_model(filename):
     if models:
         models[0].save(filename)
+
+
+def create_hull():
+    if not models:
+        raise ValueError("No linesplan loaded")
+    return models[-1].create_hull()

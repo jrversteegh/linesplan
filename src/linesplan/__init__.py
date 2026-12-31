@@ -6,3 +6,4 @@ __version__ = metadata["Version"]
 __author__ = metadata["Author"]
 
 from .lines import BSpline, Frame, Lines, load_lines_plan, save_lines_plan
+from .skin import Skin

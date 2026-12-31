@@ -4,12 +4,11 @@ from pathlib import Path
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from linesplan import load_lines_plan, save_lines_plan
+from linesplan import Skin, load_lines_plan, save_lines_plan
 
 from .body_plan import BodyPlan
 from .control import get_control_points, move_control_point, set_control_points
 from .hull_view import HullView
-from .skin import Skin
 
 FILE_FILTER = "Lines plan (*.json)"
 

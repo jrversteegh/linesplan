@@ -3,7 +3,7 @@ import logging
 import bpy
 import bpy_extras
 
-from .model import load_model, save_model
+from .model import create_hull, load_model, save_model
 from .registry import register_class
 
 _log = logging.getLogger(__name__ + ".panel")
@@ -47,6 +47,22 @@ class LinesplanSave(bpy.types.Operator, bpy_extras.io_utils.ExportHelper):
         return {"FINISHED"}
 
 
+class LinesplanCreateHull(bpy.types.Operator):
+    """Create a closed mesh of the hull, that can be exported for 3D printing"""
+
+    bl_idname = "object.linesplan_create_hull"
+    bl_label = "Create hull"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context):
+        try:
+            create_hull()
+        except ValueError as e:
+            self.report({"ERROR"}, str(e))
+            return {"CANCELLED"}
+        return {"FINISHED"}
+
+
 class LinesplanPanel(bpy.types.Panel):
     bl_label = "Linesplan"
     bl_idname = "OBJECT_PT_linesplan_panel"
@@ -59,8 +75,10 @@ class LinesplanPanel(bpy.types.Panel):
 
         layout.operator("object.linesplan_load", text="Load...")
         layout.operator("object.linesplan_save", text="Save...")
+        layout.operator("object.linesplan_create_hull", text="Create hull")
 
 
 register_class(LinesplanLoad)
 register_class(LinesplanSave)
+register_class(LinesplanCreateHull)
 register_class(LinesplanPanel)
