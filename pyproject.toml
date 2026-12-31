@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "linesplan"
-version = "0.1.4"
+version = "0.1.6"
 description = "Ship Linesplan and Hydrostatics"
 authors = ["Jaap Versteegh <j.r.versteegh@gmail.com>"]
 license = "GPLv3"
@@ -19,7 +19,7 @@ ezdxf = "^1.3.0"
 kiwisolver = "^1.4.5"
 pyparsing = "^3.1.2"
 matplotlib = "^3.8.4"
-numpy = "^1.26.4"
+numpy = ">=2.1,<3"
 scipy = "^1.13.0"
 bpy = "^5.1.0"
 
