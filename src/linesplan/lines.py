@@ -5,8 +5,13 @@ from bisect import bisect_left, insort_left
 
 import matplotlib.pyplot as plt
 import numpy as np
+from scipy import interpolate
 from scipy.integrate import simpson, trapezoid
 from scipy.optimize import newton_krylov
+
+# Version of the file format. Files without splines are saved as version 1,
+# which has no version key.
+FORMAT_VERSION = 2
 
 
 class Object:
@@ -59,12 +64,90 @@ class Chined(Object):
         ]
 
 
+class BSpline(Object):
+    """B-spline with clamped ends, i.e. it starts and ends at its outer points"""
+
+    # Number of line segments per knot span when converting to a line
+    segments = 15
+
+    def __init__(self, points, degree=None, knots=None):
+        """Create B-spline
+
+        :param points: List of control points
+        :param degree: Degree of the spline. 3 when not provided, or lower when there
+            are fewer than 4 points
+        :param knots: List of knots. Uniform when not provided
+        """
+        super().__init__()
+        self.points = [[float(c) for c in point] for point in points]
+        count = len(self.points)
+        self.degree = min(3, count - 1) if degree is None else degree
+        if self.degree < 1 or count <= self.degree:
+            raise ValueError(
+                f"B-spline of degree {self.degree} can't have {count} points"
+            )
+        if knots is None:
+            inner = np.linspace(0.0, 1.0, count - self.degree + 1).tolist()
+            knots = [0.0] * self.degree + inner + [1.0] * self.degree
+        self.knots = [float(k) for k in knots]
+        self._check_knots()
+
+    def _check_knots(self):
+        expected = len(self.points) + self.degree + 1
+        if len(self.knots) != expected:
+            raise ValueError(
+                f"B-spline has {len(self.knots)} knots, but needs {expected}"
+            )
+        if any(k2 < k1 for k1, k2 in zip(self.knots[:-1], self.knots[1:])):
+            raise ValueError("B-spline knots should be in ascending order")
+        start, end = self.knots[0], self.knots[-1]
+        if (
+            start == end
+            or self.knots[self.degree] != start
+            or self.knots[-self.degree - 1] != end
+        ):
+            raise ValueError("B-spline knots should be clamped at both ends")
+
+    def scale(self, factor):
+        """Scale the spline
+
+        :param factor: Factor to scale by
+        """
+        self.points = (np.asarray(self.points) * factor).tolist()
+
+    def offset(self, vector):
+        """Move the spline
+
+        :param vector: Vector to move by
+        """
+        self.points = (np.asarray(self.points) + np.asarray(vector)).tolist()
+
+    def to_line(self):
+        """Convert to a list of points on the spline"""
+        segments = 1 if self.degree == 1 else self.segments
+        spans = np.unique(self.knots)
+        ts = np.interp(
+            np.linspace(0, len(spans) - 1, (len(spans) - 1) * segments + 1),
+            np.arange(len(spans)),
+            spans,
+        )
+        spline = interpolate.BSpline(self.knots, np.asarray(self.points), self.degree)
+        result = spline(ts).tolist()
+        # Prevent rounding errors at the ends, because splines have to connect
+        result[0] = self.points[0][:]
+        result[-1] = self.points[-1][:]
+        return result
+
+
 class Frame(Chined):
     """Object resprenting a frame/station in a lines plan.
 
     A list of points starting at the hull's base line upwards towards and the
     deckline and then continuing to the ship's centerline. The hull is assumed
-    symmetrical, so the frame only contains one side of hull"""
+    symmetrical, so the frame only contains one side of hull
+
+    A frame can have a list of B-splines, that connect at the chines. When it has
+    splines, these define the frame: points and chines are derived from them."""
 
     x = 0.0
 
@@ -77,6 +160,32 @@ class Frame(Chined):
         if "x" in kwargs:
             self.x = float(kwargs["x"])
         self.chines = []
+        self.splines = []
+
+    def update_from_splines(self):
+        """Derive points and chines from the splines, if there are any"""
+        if not self.splines:
+            return
+        self.check_splines()
+        yz = self.splines[0].to_line()
+        chines = []
+        for spline in self.splines[1:]:
+            chines.append(len(yz) - 1)
+            yz += spline.to_line()[1:]
+        self.yz = yz
+        self.chines = chines
+
+    def check_splines(self):
+        """Raise ValueError when the splines don't connect"""
+        for i, (s1, s2) in enumerate(zip(self.splines[:-1], self.splines[1:])):
+            if not np.allclose(s1.points[-1], s2.points[0], rtol=0, atol=1e-9):
+                raise ValueError(
+                    f"Splines {i} and {i + 1} of frame at x={self.x} don't connect"
+                )
+
+    def _check_no_splines(self):
+        if self.splines:
+            raise ValueError("Frame is defined by splines. Edit the splines instead")
 
     def scale(self, factor):
         """Scale the frame
@@ -85,6 +194,8 @@ class Frame(Chined):
         """
         scaled = np.asarray(self.yz) * factor
         self.yz = [list(i) for i in scaled]
+        for spline in self.splines:
+            spline.scale(factor)
 
     def offset(self, vector):
         """Move the frame in the plane of the frame
@@ -93,6 +204,8 @@ class Frame(Chined):
         """
         offset = np.asarray(self.yz) + np.asarray(vector)
         self.yz = [list(i) for i in offset]
+        for spline in self.splines:
+            spline.offset(vector)
 
     def insert(self, index, yz, chine=False):
         """Insert a point into the frame
@@ -101,6 +214,7 @@ class Frame(Chined):
         :param yz: 2D coordinate of point to insert
         :param chine: Whether the point is a chine point
         """
+        self._check_no_splines()
         self.yz.insert(index, yz)
         self.update_chines(index, 1)
         if chine:
@@ -111,6 +225,7 @@ class Frame(Chined):
 
         :param index: Index of point to delete
         """
+        self._check_no_splines()
         self.yz.pop(index)
         self.update_chines(index, -1)
 
@@ -236,6 +351,10 @@ class Lines:
         :param margin: Threshold y value of last frame point to consider it being on the center line
         """
         for frame in self.frames:
+            if frame.splines:
+                self._close_splines(frame, margin)
+                continue
+
             if frame.yz[0][0] < margin:
                 frame.yz[0][0] = 0.0
             else:
@@ -247,6 +366,21 @@ class Lines:
             else:
                 frame.add_chine(len(frame) - 1)
                 frame.yz.append([0.0, frame.yz[-1][1]])
+
+    @staticmethod
+    def _close_splines(frame, margin):
+        start = frame.splines[0].points[0]
+        if start[0] < margin:
+            start[0] = 0.0
+        else:
+            frame.splines.insert(0, BSpline([[0.0, start[1]], start]))
+
+        end = frame.splines[-1].points[-1]
+        if end[0] < margin:
+            end[0] = 0.0
+        else:
+            frame.splines.append(BSpline([end, [0.0, end[1]]]))
+        frame.update_from_splines()
 
     def scale(self, factor):
         """Scale all frames
@@ -272,6 +406,9 @@ def load_lines_plan(filename):
     result = Lines()
     with open(filename) as f:
         data = json.loads(f.read())
+        version = data.get("version", 1)
+        if version > FORMAT_VERSION:
+            raise ValueError(f"Unsupported lines plan format version: {version}")
         result.name = data["name"]
         for f in data["frames"]:
             frame = Frame()
@@ -279,6 +416,11 @@ def load_lines_plan(filename):
             frame.yz = f["yz"]
             if "chines" in f:
                 frame.chines = f["chines"]
+            if "splines" in f:
+                frame.splines = [
+                    BSpline(s["points"], s["degree"], s["knots"]) for s in f["splines"]
+                ]
+                frame.check_splines()
             result.frames.append(frame)
     return result
 
@@ -286,10 +428,23 @@ def load_lines_plan(filename):
 def save_lines_plan(lines, filename):
     """Save linesplan to file in dedicated format
 
+    Points and chines of frames with splines are updated from the splines first
+
     :param filename: Filename to save the lines to
     """
-    frames = [{"x": fr.x, "yz": fr.yz, "chines": fr.chines} for fr in lines.frames]
-    s = json.dumps({"name": lines.name, "frames": frames}, indent=2)
+    data = {"name": lines.name, "frames": []}
+    if any(frame.splines for frame in lines.frames):
+        data = {"version": FORMAT_VERSION, **data}
+    for frame in lines.frames:
+        frame.update_from_splines()
+        frame_data = {"x": frame.x, "yz": frame.yz, "chines": frame.chines}
+        if frame.splines:
+            frame_data["splines"] = [
+                {"degree": s.degree, "knots": s.knots, "points": s.points}
+                for s in frame.splines
+            ]
+        data["frames"].append(frame_data)
+    s = json.dumps(data, indent=2)
     with open(filename, "w") as f:
         f.write(s)
 
