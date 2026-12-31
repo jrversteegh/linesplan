@@ -90,6 +90,85 @@ class TestBSpline(unittest.TestCase):
                 self.assertRaises(ValueError, BSpline, *args)
 
 
+class TestCenterLine(unittest.TestCase):
+
+    def setUp(self):
+        self.lines = Lines()
+        for x, z in ((0, 1), (1, 0), (2, 0), (3, 0.5)):
+            self.lines.frames.append(Frame([[0.0, float(z)], [1.0, 2.0]], x=x))
+        f1, f2, f3, f4 = self.lines.frames
+        # With a heel between the first two frames and a stem
+        points = [[-1.0, 2.0], f1, [0.9, 0.1], f2, f3, f4, [3.5, 2.0]]
+        self.lines.center_line = Vertical(points)
+        self.lines.center_line.chines = [2]
+
+    def test_through_points(self):
+        center_line = self.lines.center_line
+        self.assertEqual([0, 1], center_line.xz[1])
+        s1, s2 = center_line.get_splines()
+        self.assertEqual([2, 3], [s1.degree, s2.degree])
+        for spline, section in zip((s1, s2), center_line.sections()):
+            line = np.asarray(section)
+            curve = interpolate.BSpline(spline.knots, spline.points, spline.degree)
+            lengths = np.linalg.norm(np.diff(line, axis=0), axis=1)
+            ts = np.concatenate(([0], np.cumsum(lengths))) / np.sum(lengths)
+            np.testing.assert_allclose(curve(ts), line, atol=1e-9)
+
+    def test_follows_frame(self):
+        self.lines.frames[2].yz[0][1] = -0.2
+        self.assertEqual([2, -0.2], self.lines.center_line.xz[4])
+        # Copies have their own frames
+        lines = copy.deepcopy(self.lines)
+        lines.frames[2].yz[0][1] = -0.4
+        self.assertEqual([2, -0.4], lines.center_line.xz[4])
+        self.assertEqual([2, -0.2], self.lines.center_line.xz[4])
+
+    def test_scale(self):
+        self.lines.scale(2)
+        self.assertEqual(
+            [[-1, 4], [0, 2], [0.9, 0.2], [1, 0], [2, 0], [3, 1], [3.5, 4]],
+            self.lines.center_line.xz,
+        )
+
+    def test_insert_delete(self):
+        center_line = self.lines.center_line
+        center_line.insert(1, [-0.5, 1.5])
+        self.assertEqual([3], center_line.chines)
+        center_line.delete(1)
+        center_line.delete(1)
+        self.assertEqual([1], center_line.chines)
+        self.assertEqual([0.9, 0.1], center_line.xz[1])
+
+    def test_load_save(self):
+        filename = scriptdir / "../output/center_line.json"
+        expected = self.lines.center_line.xz
+        # Point of a removed frame remains and others still refer to the same frame
+        self.lines.frames.pop(1)
+        self.lines.save(filename)
+        loaded = load_lines_plan(filename)
+        self.assertEqual(expected, loaded.center_line.xz)
+        self.assertEqual([2], loaded.center_line.chines)
+        f1, f3, f4 = loaded.frames
+        points = loaded.center_line.points
+        self.assertEqual([1, 0], points[3])
+        for i, frame in ((1, f1), (4, f3), (5, f4)):
+            self.assertIs(frame, points[i])
+
+    def test_load_invalid(self):
+        filename = scriptdir / "../output/center_line_invalid.json"
+        self.lines.save(filename)
+        with open(filename) as f:
+            data = json.load(f)
+        for index in (4, -1, "a"):
+            data["center_line"]["points"][1] = {"frame": index}
+            with open(filename, "w") as f:
+                json.dump(data, f)
+            self.assertRaises(ValueError, load_lines_plan, filename)
+
+    def test_off_center(self):
+        self.assertRaises(NotImplementedError, lambda: Vertical([Frame()], y=1).xz)
+
+
 class TestFrameSplines(unittest.TestCase):
 
     def setUp(self):

@@ -10,8 +10,8 @@ from scipy import interpolate
 from scipy.integrate import simpson, trapezoid
 from scipy.optimize import newton_krylov
 
-# Version of the file format. Files without splines are saved as version 1,
-# which has no version key.
+# Version of the file format. Files without splines, center line and transom are saved
+# as version 1, which has no version key.
 FORMAT_VERSION = 2
 
 
@@ -141,6 +141,21 @@ class BSpline(Object):
             points[1:-1] = np.linalg.lstsq(a[:, 1:-1], b, rcond=None)[0]
         result.points = points.tolist()
         return result
+
+    @classmethod
+    def through(cls, line):
+        """Create B-spline that goes through all points of a line
+
+        :param line: Line (list of points)
+        """
+        line = np.asarray(line, dtype=float)
+        lengths = np.linalg.norm(line[1:] - line[:-1], axis=1)
+        if len(line) < 2 or np.any(lengths == 0.0):
+            raise ValueError("Need at least two points, that don't coincide")
+        ts = np.concatenate(([0.0], np.cumsum(lengths)))
+        degree = min(3, len(line) - 1)
+        spline = interpolate.make_interp_spline(ts / ts[-1], line, k=degree)
+        return cls(spline.c, degree, spline.t)
 
     def scale(self, factor):
         """Scale the spline
@@ -311,49 +326,87 @@ class Frame(Chined):
 
 
 class Vertical(Chined):
-    """Vertical section of lines plan"""
+    """Vertical section of lines plan
+
+    Its points are either [x, z] coordinates or frames. A frame stands for the point
+    where the vertical crosses that frame, so the vertical follows the frame when that
+    changes."""
 
     y = 0.0  # Distance from center line
 
     def __init__(self, *args, **kwargs):
         super().__init__()
         if len(args) > 0:
-            self.xz = args[0][:]
+            self.points = args[0][:]
         else:
-            self.xz = []
+            self.points = []
         if "y" in kwargs:
             self.y = float(kwargs["y"])
         self.chines = []
 
-    def insert(self, index, xz, chine=False):
+    @property
+    def xz(self):
+        """Coordinates of all points"""
+        return [
+            self._get_crossing(p) if isinstance(p, Frame) else list(p)
+            for p in self.points
+        ]
+
+    def _get_crossing(self, frame):
+        if self.y != 0.0:
+            raise NotImplementedError("Only the center line can refer to frames")
+        return [frame.x, frame.yz[0][1]]
+
+    def scale(self, factor):
+        """Scale the vertical. Frames aren't scaled
+
+        :param factor: Factor to scale z
+        """
+        self.points = [
+            p if isinstance(p, Frame) else [p[0], p[1] * factor] for p in self.points
+        ]
+
+    def insert(self, index, point, chine=False):
         """Insert a point into the vertical
 
-        :param index: Position in frame point list to insert at
-        :param yz: 2D coordinate of point to insert
+        :param index: Position in point list to insert at
+        :param point: 2D coordinate of point to insert or a frame
         :param chine: Whether the point is a chine point
         """
-        self.xz.insert(index, xz)
+        self.points.insert(index, point)
         self.update_chines(index, 1)
         if chine:
             self.add_chine(index)
 
     def delete(self, index):
-        self.xz.pop(index)
+        self.points.pop(index)
         self.update_chines(index, -1)
 
     def __len__(self):
-        return len(self.xz)
+        return len(self.points)
 
     def sections(self):
         """Generator of piecewise smooth sections in vertical
 
         Adjacent sections share the chine point between them
         """
+        xz = self.xz
         i = 0
         for c in self.chines:
-            yield self.xz[i : c + 1]
+            yield xz[i : c + 1]
             i = c
-        yield self.xz[i:]
+        yield xz[i:]
+
+    def get_splines(self):
+        """Get list with a B-spline through the points of each section"""
+        return [BSpline.through(section) for section in self.sections()]
+
+    def to_line(self):
+        """Convert to a list of points on the splines"""
+        result = []
+        for spline in self.get_splines():
+            result += spline.to_line()[1 if result else 0 :]
+        return result
 
 
 class Line(Chined):
@@ -399,9 +452,19 @@ class Line(Chined):
 
 
 class Lines:
-    """Lines plan: a collection of frames"""
+    """Lines plan: a collection of frames
+
+    The optional center line and transom define the ends of the hull, beyond the first
+    and last frame:
+     - The center line runs from the top of the stern, along the keel, to the top of the
+       stem. Between the frames and their references, it can have additional points.
+     - The transom is one side of the outline of the stern. Like a frame, it runs from
+       the center line at the bottom, along the deck edge, to the center line at the
+       top. It has the same sections as the first frame, but doesn't have to be in a
+       plane."""
 
     center_line: Vertical = None
+    transom: Line = None
     deck_line: Line = None
     chines: list[Line] = None
 
@@ -475,6 +538,12 @@ class Lines:
         """
         for frame in self.frames:
             frame.scale(factor)
+        if self.center_line:
+            self.center_line.scale(factor)
+        if self.transom:
+            self.transom.xyz = [
+                [x, y * factor, z * factor] for x, y, z in self.transom.xyz
+            ]
 
     def save(self, filename):
         """Save the lines to disk
@@ -508,7 +577,25 @@ def load_lines_plan(filename):
                 ]
                 frame.check_splines()
             result.frames.append(frame)
+        if "center_line" in data:
+            result.center_line = Vertical(
+                [
+                    _load_reference(p, result.frames) if isinstance(p, dict) else p
+                    for p in data["center_line"]["points"]
+                ]
+            )
+            result.center_line.chines = data["center_line"]["chines"]
+        if "transom" in data:
+            result.transom = Line(data["transom"]["xyz"])
+            result.transom.chines = data["transom"]["chines"]
     return result
+
+
+def _load_reference(point, frames):
+    index = point["frame"]
+    if index not in range(len(frames)):
+        raise ValueError(f"Center line refers to frame {index}, which doesn't exist")
+    return frames[index]
 
 
 def save_lines_plan(lines, filename):
@@ -519,7 +606,8 @@ def save_lines_plan(lines, filename):
     :param filename: Filename to save the lines to
     """
     data = {"name": lines.name, "frames": []}
-    if any(frame.splines for frame in lines.frames):
+    has_ends = lines.center_line or lines.transom
+    if has_ends or any(frame.splines for frame in lines.frames):
         data = {"version": FORMAT_VERSION, **data}
     for frame in lines.frames:
         frame.update_from_splines()
@@ -530,6 +618,18 @@ def save_lines_plan(lines, filename):
                 for s in frame.splines
             ]
         data["frames"].append(frame_data)
+    if lines.center_line:
+        # Frames that were removed from the lines plan are saved as coordinates
+        indices = {id(frame): i for i, frame in enumerate(lines.frames)}
+        data["center_line"] = {
+            "points": [
+                {"frame": indices[id(point)]} if id(point) in indices else xz
+                for point, xz in zip(lines.center_line.points, lines.center_line.xz)
+            ],
+            "chines": lines.center_line.chines,
+        }
+    if lines.transom:
+        data["transom"] = {"xyz": lines.transom.xyz, "chines": lines.transom.chines}
     s = json.dumps(data, indent=2)
     with open(filename, "w") as f:
         f.write(s)

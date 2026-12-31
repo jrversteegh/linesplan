@@ -136,7 +136,7 @@ class Window(QtWidgets.QMainWindow):
         self._selected = None
         self._undo_stack.clear()
         try:
-            self._skin = Skin(lines.frames)
+            self._skin = Skin(lines)
         except ValueError:
             self._skin = None  # Only show the frames
         self._body_plan.set_frames(lines.frames)

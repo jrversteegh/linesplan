@@ -51,13 +51,12 @@ class Model:
         except ImportError:
             raise ValueError("Installed linesplan is too old. Please update")
 
-        frames = self.lines.frames
-        if not all(frame.splines for frame in frames):
+        lines = self.lines
+        if not all(frame.splines for frame in lines.frames):
             # Fit a copy, because the fitted points shouldn't end up in a saved file
-            lines = copy.deepcopy(self.lines)
+            lines = copy.deepcopy(lines)
             lines.fit_splines()
-            frames = lines.frames
-        vertices, faces = Skin(frames).get_mesh()
+        vertices, faces = Skin(lines).get_mesh()
         mesh = bpy.data.meshes.new(name="Hull")
         mesh.from_pydata(vertices, [], faces)
         mesh.update()

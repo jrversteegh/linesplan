@@ -30,7 +30,9 @@ class TestSkin(unittest.TestCase):
 
     def test_interpolates_frames(self):
         frames = self.lines.frames
-        surfaces = Skin(frames).get_surfaces()
+        self.lines.center_line = None
+        self.lines.transom = None
+        surfaces = Skin(self.lines).get_surfaces()
         self.assertEqual(3, len(surfaces))
         for i, surface in enumerate(surfaces):
             rows = surface[:: Skin.segments_x]
@@ -42,21 +44,24 @@ class TestSkin(unittest.TestCase):
                 np.testing.assert_allclose(row[-1, 1:], points[-1], atol=1e-9)
 
     def test_follows_changes(self):
-        skin = Skin(self.lines.frames)
-        before = skin.get_surfaces()[1]
+        skin = Skin(self.lines)
+        first = skin.segments_end  # First rows are between frame and transom
+        before = skin.get_surfaces()[1][first:]
         self.lines.frames[20].splines[1].points[5] = [2.5, 1.5]
-        change = np.abs(skin.get_surfaces()[1] - before).max(axis=(1, 2))
+        change = np.abs(skin.get_surfaces()[1][first:] - before).max(axis=(1, 2))
         self.assertAlmostEqual(20 * Skin.segments_x, np.argmax(change), delta=2)
 
     def test_no_surface(self):
         frames = self.lines.frames
-        self.assertRaises(ValueError, Skin, frames[:1])
-        self.assertRaises(ValueError, Skin, frames[::-1])
+        for wrong_frames in (frames[:1], frames[::-1]):
+            self.lines.frames = wrong_frames
+            self.assertRaises(ValueError, Skin, self.lines)
+        self.lines.frames = frames
         frames[3].fit_splines([2, 8, 4])
-        self.assertRaises(ValueError, Skin, frames)
+        self.assertRaises(ValueError, Skin, self.lines)
 
 
-class TestMesh(unittest.TestCase):
+class ClosedMeshTest(unittest.TestCase):
 
     def check_closed(self, vertices, faces):
         # In a closed mesh, every edge is used once in either direction
@@ -66,6 +71,9 @@ class TestMesh(unittest.TestCase):
         self.assertEqual(set(range(len(vertices))), {v for f in faces for v in f})
         # No holes through the hull
         self.assertEqual(2, len(vertices) - len(edges) // 2 + len(faces))
+
+
+class TestMesh(ClosedMeshTest):
 
     def test_box(self):
         lines = Lines()
@@ -77,13 +85,13 @@ class TestMesh(unittest.TestCase):
                 BSpline([[1, 2], [0, 2]]),
             ]
             lines.frames.append(frame)
-        vertices, faces = Skin(lines.frames).get_mesh()
+        vertices, faces = Skin(lines).get_mesh()
         self.check_closed(vertices, faces)
         self.assertAlmostEqual(12, get_volume(vertices, faces))
         # Flat deck when there is none
         for frame in lines.frames:
             frame.splines.pop()
-        vertices, faces = Skin(lines.frames).get_mesh()
+        vertices, faces = Skin(lines).get_mesh()
         self.check_closed(vertices, faces)
         self.assertAlmostEqual(12, get_volume(vertices, faces))
 
@@ -93,9 +101,119 @@ class TestMesh(unittest.TestCase):
             with self.subTest(name=name):
                 lines = load_lines_plan(scriptdir / f"../data/{name}.json")
                 lines.fit_splines()
-                vertices, faces = Skin(lines.frames).get_mesh()
+                lines.center_line = None
+                lines.transom = None
+                vertices, faces = Skin(lines).get_mesh()
                 self.check_closed(vertices, faces)
                 lines.close_frames()
                 expected = get_hull_volume(lines.frames)
                 volume = get_volume(vertices, faces)
                 self.assertAlmostEqual(1, volume / expected, delta=0.01)
+
+
+class TestEnds(ClosedMeshTest):
+
+    def setUp(self):
+        self.lines = load_lines_plan(scriptdir / "../data/tally_ho.json")
+        self.lines.fit_splines()
+
+    def test_mesh(self):
+        center_line, transom = self.lines.center_line, self.lines.transom
+        volumes = []
+        for self.lines.center_line, self.lines.transom in (
+            (None, None),
+            (center_line, None),
+            (None, transom),
+            (center_line, transom),
+        ):
+            vertices, faces = Skin(self.lines).get_mesh()
+            self.check_closed(vertices, faces)
+            volumes.append(get_volume(vertices, faces))
+        self.assertEqual(min(volumes), volumes[0])
+        self.assertEqual(max(volumes), volumes[-1])
+
+    def test_bow(self):
+        bow = Skin(self.lines).get_points()[-1]
+        np.testing.assert_allclose(bow[:, 1], 0, atol=1e-9)
+        top = self.lines.center_line.xz[-1]
+        np.testing.assert_allclose(bow[-1, [0, 2]], top, atol=1e-9)
+        # All points are on the stem, which rises monotonically
+        line = np.array(self.lines.center_line.to_line())
+        x, z = line[line[:, 0] > self.lines.frames[-2].x].T
+        np.testing.assert_allclose(np.interp(bow[:, 2], z, x), bow[:, 0], atol=2e-3)
+
+    def test_transom(self):
+        transom = self.lines.transom.xyz
+        stern = Skin(self.lines).get_points()[0]
+        np.testing.assert_allclose(stern[-1], transom[-1], atol=1e-9)
+        edge = transom[self.lines.transom.chines[1]]
+        self.assertLess(np.linalg.norm(stern - edge, axis=1).min(), 1e-9)
+        # The transom of the Tally Ho is flat, but not vertical
+        a = np.column_stack((stern[:, 2], np.ones(len(stern))))
+        (slope, start), *_ = np.linalg.lstsq(a, stern[:, 0], rcond=None)
+        self.assertAlmostEqual(-1405 / 3700, slope, delta=1e-3)
+        np.testing.assert_allclose(a @ [slope, start], stern[:, 0], atol=1e-3)
+
+    def test_smooth_at_frames(self):
+
+        class FineSkin(Skin):
+            segments_x = 200
+            segments_end = 200
+
+        points = FineSkin(self.lines).get_points()
+        for i in (FineSkin.segments_end, len(points) - 1 - FineSkin.segments_end):
+            # Halfway the side, where the ends are well away from the frame
+            p1, p2, p3 = points[i - 1 : i + 2, 25]
+            d1, d2 = p2 - p1, p3 - p2
+            cos = np.dot(d1, d2) / np.linalg.norm(d1) / np.linalg.norm(d2)
+            self.assertLess(np.degrees(np.arccos(cos)), 0.5)
+
+    def test_keel(self):
+        skin = Skin(self.lines)
+        points = skin.get_points()[Skin.segments_end : -Skin.segments_end]
+        keel = points[:, 0]
+        x, z = np.transpose(self.lines.center_line.to_line())
+        np.testing.assert_allclose(keel[:, 2], np.interp(keel[:, 0], x, z), atol=0.01)
+        # Frames and everything well above the keel stay the same
+        self.lines.center_line = None
+        original = skin.get_points()[Skin.segments_end :]
+        frames = slice(None, None, Skin.segments_x)
+        np.testing.assert_allclose(points[frames], original[frames], atol=1e-9)
+        above = original[:, :, 2] > keel[:, 2:] + 0.75
+        np.testing.assert_allclose(points[above], original[above], atol=1e-9)
+
+    def test_keel_follows_frame(self):
+        skin = Skin(self.lines)
+        row = Skin.segments_end + 20 * Skin.segments_x
+        before = skin.get_points()[:, 0, 2]
+        frame = self.lines.frames[20]
+        for point in (*frame.splines[0].points, frame.splines[1].points[0]):
+            point[1] -= 0.1
+        frame.update_from_splines()
+        change = skin.get_points()[:, 0, 2] - before
+        self.assertAlmostEqual(-0.1, change[row])
+        self.assertEqual(row, np.argmax(np.abs(change)))
+        # Neighbour frames stay where they are
+        for i in (-Skin.segments_x, Skin.segments_x):
+            self.assertAlmostEqual(0, change[row + i])
+
+    def test_wrong_transom(self):
+        self.lines.transom.chines = [1]
+        self.assertRaises(ValueError, Skin(self.lines).get_points)
+
+    def test_scale_save(self):
+        self.lines.scale(2)
+        filename = scriptdir / "../output/ends.json"
+        self.lines.save(filename)
+        original = load_lines_plan(scriptdir / "../data/tally_ho.json")
+        loaded = load_lines_plan(filename)
+        for name, attribute, factors in (
+            ("center_line", "xz", [1, 2]),
+            ("transom", "xyz", [1, 2, 2]),
+        ):
+            points = np.array(getattr(getattr(original, name), attribute))
+            scaled = getattr(getattr(loaded, name), attribute)
+            np.testing.assert_allclose(scaled, points * factors)
+            self.assertEqual(
+                getattr(original, name).chines, getattr(loaded, name).chines
+            )
