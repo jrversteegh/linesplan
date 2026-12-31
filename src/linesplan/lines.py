@@ -16,50 +16,50 @@ class Object:
         super().__init__()
 
 
-class Kinked(Object):
-    """Object that has a list with indices to kink/chine points"""
+class Chined(Object):
+    """Object that has a list with indices to chine points"""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        if "kinks" in kwargs:
-            self.kinks = list(kwargs["kinks"])
+        if "chines" in kwargs:
+            self.chines = list(kwargs["chines"])
 
-    def add_kink(self, index):
-        """Add a kink/chine point
+    def add_chine(self, index):
+        """Add a chine point
 
         :param index: Index of non smooth point
         """
-        if index not in self.kinks:
-            insort_left(self.kinks, index)
+        if index not in self.chines:
+            insort_left(self.chines, index)
 
-    def remove_kink(self, index, fail_non_existing=False):
-        """Remove kink
+    def remove_chine(self, index, fail_non_existing=False):
+        """Remove chine
 
-        :param index: Index of kink point
-        :param fail_non_existing: Whether to fail when the kink isn't in the list
+        :param index: Index of chine point
+        :param fail_non_existing: Whether to fail when the chine isn't in the list
         """
-        if index in self.kinks or fail_non_existing:
-            self.kinks.remove(index)
+        if index in self.chines or fail_non_existing:
+            self.chines.remove(index)
 
-    def delete_kink(self, index):
-        """Delete kink
+    def delete_chine(self, index):
+        """Delete chine
 
-        :param index: Index in list of kinks/chines
+        :param index: Index in list of chines
         """
-        self.kinks.pop(index)
+        self.chines.pop(index)
 
-    def update_kinks(index, direction):
-        i = bisect_left(self.kinks, index)
-        if direction < 0 and self.kinks[i] == index:
+    def update_chines(self, index, direction):
+        i = bisect_left(self.chines, index)
+        if direction < 0 and i < len(self.chines) and self.chines[i] == index:
             j = i + 1
         else:
             j = i
-        self.kinks = [k for k in self.kinks[:i]] + [
-            k + direction for k in self.kinks[j:]
+        self.chines = [c for c in self.chines[:i]] + [
+            c + direction for c in self.chines[j:]
         ]
 
 
-class Frame(Kinked):
+class Frame(Chined):
     """Object resprenting a frame/station in a lines plan.
 
     A list of points starting at the hull's base line upwards towards and the
@@ -99,12 +99,12 @@ class Frame(Kinked):
 
         :param index: Position in frame point list to insert at
         :param yz: 2D coordinate of point to insert
-        :param chine: Whether the point represents a chine/is a kink point
+        :param chine: Whether the point is a chine point
         """
         self.yz.insert(index, yz)
-        self.update_kinks(index, 1)
+        self.update_chines(index, 1)
         if chine:
-            self.add_kink(index)
+            self.add_chine(index)
 
     def delete(self, index):
         """Remove point at index
@@ -112,7 +112,7 @@ class Frame(Kinked):
         :param index: Index of point to delete
         """
         self.yz.pop(index)
-        self.update_kinks(index, -1)
+        self.update_chines(index, -1)
 
     def __len__(self):
         """Number of points in the frame"""
@@ -127,7 +127,7 @@ class Frame(Kinked):
         yield self.yz[i:]
 
 
-class Vertical(Kinked):
+class Vertical(Chined):
     """Vertical section of lines plan"""
 
     y = 0.0  # Distance from center line
@@ -140,23 +140,23 @@ class Vertical(Kinked):
             self.xz = []
         if "y" in kwargs:
             self.y = float(kwargs["y"])
-        self.kinks = []
+        self.chines = []
 
-    def insert(self, index, xz, kink=False):
+    def insert(self, index, xz, chine=False):
         """Insert a point into the vertical
 
         :param index: Position in frame point list to insert at
         :param yz: 2D coordinate of point to insert
-        :param chine: Whether the point represents a chine/is a kink point
+        :param chine: Whether the point is a chine point
         """
         self.xz.insert(index, xz)
-        self.update_kinks(index, 1)
-        if kink:
-            self.add_kink(index)
+        self.update_chines(index, 1)
+        if chine:
+            self.add_chine(index)
 
     def delete(self, index):
         self.xz.pop(index)
-        self.update_kinks(index, -1)
+        self.update_chines(index, -1)
 
     def __len__(self):
         return len(self.xz)
@@ -164,13 +164,13 @@ class Vertical(Kinked):
     def sections(self):
         """Generator of piecewise smooth sections in vertical"""
         i = 0
-        for k in self.kinks:
-            yield self.xz[i:k]
-            i = k
+        for c in self.chines:
+            yield self.xz[i:c]
+            i = c
         yield self.xz[i:]
 
 
-class Line(Kinked):
+class Line(Chined):
     """3D Line"""
 
     def __init__(self, *args, **kwargs):
@@ -179,22 +179,23 @@ class Line(Kinked):
             self.xyz = args[0][:]
         else:
             self.xyz = []
+        self.chines = []
 
-    def insert(self, index, xyz, kink=False):
+    def insert(self, index, xyz, chine=False):
         """Insert point in line
 
         :param index: Position in line point list to insert at
         :param yz: 3D coordinate of point to insert
-        :param chine: Whether the point represents a chine/is a kink point
+        :param chine: Whether the point is a chine point
         """
         self.xyz.insert(index, xyz)
-        self.update_kinks(index, 1)
-        if kink:
-            self.add_kink(index)
+        self.update_chines(index, 1)
+        if chine:
+            self.add_chine(index)
 
     def delete(self, index):
         self.xyz.pop(index)
-        self.update_kinks(index, -1)
+        self.update_chines(index, -1)
 
     def __len__(self):
         return len(self.xyz)
@@ -202,9 +203,9 @@ class Line(Kinked):
     def sections(self):
         """Generator of piecewise smooth sections in line"""
         i = 0
-        for k in self.kinks:
-            yield self.xyz[i:k]
-            i = k
+        for c in self.chines:
+            yield self.xyz[i:c]
+            i = c
         yield self.xyz[i:]
 
 
@@ -229,13 +230,13 @@ class Lines:
             if frame.yz[0][0] < margin:
                 frame.yz[0][0] = 0.0
             else:
-                frame.chines.insert(0, 1)
-                frame.yz.insert(0, [0.0, frame.yz[0][1]])
+                frame.insert(0, [0.0, frame.yz[0][1]])
+                frame.add_chine(1)
 
             if frame.yz[-1][0] < margin:
                 frame.yz[-1][0] = 0.0
             else:
-                frame.chines.append(len(frame.yz) - 1)
+                frame.add_chine(len(frame) - 1)
                 frame.yz.append([0.0, frame.yz[-1][1]])
 
     def scale(self, factor):
