@@ -12,7 +12,17 @@ scriptdir = Path(os.path.dirname(os.path.realpath(__file__)))
 
 
 class TestLines(unittest.TestCase):
-    pass
+
+    def test_sections(self):
+        for cls, dim in ((Frame, 2), (Vertical, 2), (Line, 3)):
+            with self.subTest(cls=cls.__name__):
+                points = [[float(i)] * dim for i in range(6)]
+                obj = cls(points)
+                self.assertEqual([points], list(obj.sections()))
+                obj.add_chine(2)
+                obj.add_chine(4)
+                expected = [points[0:3], points[2:5], points[4:6]]
+                self.assertEqual(expected, list(obj.sections()))
 
 
 class TestFunctions(unittest.TestCase):

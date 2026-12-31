@@ -119,10 +119,13 @@ class Frame(Chined):
         return len(self.yz)
 
     def sections(self):
-        """Generator of piecewise smooth sections in frame"""
+        """Generator of piecewise smooth sections in frame
+
+        Adjacent sections share the chine point between them
+        """
         i = 0
         for c in self.chines:
-            yield self.yz[i:c]
+            yield self.yz[i : c + 1]
             i = c
         yield self.yz[i:]
 
@@ -162,10 +165,13 @@ class Vertical(Chined):
         return len(self.xz)
 
     def sections(self):
-        """Generator of piecewise smooth sections in vertical"""
+        """Generator of piecewise smooth sections in vertical
+
+        Adjacent sections share the chine point between them
+        """
         i = 0
         for c in self.chines:
-            yield self.xz[i:c]
+            yield self.xz[i : c + 1]
             i = c
         yield self.xz[i:]
 
@@ -201,10 +207,13 @@ class Line(Chined):
         return len(self.xyz)
 
     def sections(self):
-        """Generator of piecewise smooth sections in line"""
+        """Generator of piecewise smooth sections in line
+
+        Adjacent sections share the chine point between them
+        """
         i = 0
         for c in self.chines:
-            yield self.xyz[i:c]
+            yield self.xyz[i : c + 1]
             i = c
         yield self.xyz[i:]
 
