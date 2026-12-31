@@ -11,6 +11,7 @@ from .lines import (
     Line,
     Lines,
     Vertical,
+    Waterline,
     load_lines_plan,
     save_lines_plan,
 )

@@ -165,8 +165,31 @@ class TestCenterLine(unittest.TestCase):
                 json.dump(data, f)
             self.assertRaises(ValueError, load_lines_plan, filename)
 
-    def test_off_center(self):
-        self.assertRaises(NotImplementedError, lambda: Vertical([Frame()], y=1).xz)
+
+class TestCrossings(unittest.TestCase):
+
+    def setUp(self):
+        self.frames = [
+            Frame([[0, 0], [2, 1], [3, 3 + x], [0, 4 + x]], x=x) for x in range(3)
+        ]
+
+    def test_vertical(self):
+        vertical = Vertical([[-1, 2], *self.frames], y=1)
+        self.assertEqual([[-1, 2], [0, 0.5], [1, 0.5], [2, 0.5]], vertical.xz)
+        self.frames[1].yz[1] = [2, 2]
+        self.assertEqual([1, 1], vertical.xz[2])
+
+    def test_waterline(self):
+        waterline = Waterline([*self.frames, [3, 0]], z=2)
+        np.testing.assert_allclose(
+            waterline.xy, [[0, 2.5], [1, 2 + 1 / 3], [2, 2.25], [3, 0]]
+        )
+        np.testing.assert_allclose(waterline.to_line()[-1], [3, 0], atol=1e-9)
+
+    def test_no_crossing(self):
+        self.assertRaises(ValueError, lambda: Vertical(self.frames, y=3.5).xz)
+        self.assertRaises(ValueError, lambda: Waterline(self.frames, z=-1).xy)
+        self.assertRaises(ValueError, lambda: Waterline([Frame()], z=1).xy)
 
 
 class TestFrameSplines(unittest.TestCase):

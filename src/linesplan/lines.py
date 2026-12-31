@@ -325,49 +325,45 @@ class Frame(Chined):
         yield self.yz[i:]
 
 
-class Vertical(Chined):
-    """Vertical section of lines plan
+class PlaneCurve(Chined):
+    """Lengthwise curve in a plane: base of verticals and waterlines
 
-    Its points are either [x, z] coordinates or frames. A frame stands for the point
-    where the vertical crosses that frame, so the vertical follows the frame when that
-    changes."""
+    Its points are either coordinates or frames. A frame stands for the point where the
+    curve crosses that frame, so the curve follows the frame when that changes."""
 
-    y = 0.0  # Distance from center line
+    def __init__(self, points=()):
+        """Create curve
 
-    def __init__(self, *args, **kwargs):
+        :param points: List of points and frames
+        """
         super().__init__()
-        if len(args) > 0:
-            self.points = args[0][:]
-        else:
-            self.points = []
-        if "y" in kwargs:
-            self.y = float(kwargs["y"])
+        self.points = list(points)
         self.chines = []
 
+    def _get_crossing(self, frame):
+        raise NotImplementedError
+
     @property
-    def xz(self):
+    def coordinates(self):
         """Coordinates of all points"""
         return [
             self._get_crossing(p) if isinstance(p, Frame) else list(p)
             for p in self.points
         ]
 
-    def _get_crossing(self, frame):
-        if self.y != 0.0:
-            raise NotImplementedError("Only the center line can refer to frames")
-        return [frame.x, frame.yz[0][1]]
-
-    def scale(self, factor):
-        """Scale the vertical. Frames aren't scaled
-
-        :param factor: Factor to scale z
-        """
-        self.points = [
-            p if isinstance(p, Frame) else [p[0], p[1] * factor] for p in self.points
-        ]
+    def _cross(self, frame, axis, level):
+        """Get other coordinate of the point where the frame has the level on the axis"""
+        yz = np.asarray(frame.yz, dtype=float).reshape(-1, 2)
+        if len(yz) == 0:
+            raise ValueError(f"Frame at x={frame.x} has no points")
+        branch = get_branch(yz[:, axis])
+        levels = yz[branch, axis]
+        if not levels[0] <= level <= levels[-1]:
+            raise ValueError(f"Frame at x={frame.x} doesn't cross curve at {level}")
+        return float(np.interp(level, levels, yz[branch, 1 - axis]))
 
     def insert(self, index, point, chine=False):
-        """Insert a point into the vertical
+        """Insert a point into the curve
 
         :param index: Position in point list to insert at
         :param point: 2D coordinate of point to insert or a frame
@@ -386,16 +382,16 @@ class Vertical(Chined):
         return len(self.points)
 
     def sections(self):
-        """Generator of piecewise smooth sections in vertical
+        """Generator of piecewise smooth sections in the curve
 
         Adjacent sections share the chine point between them
         """
-        xz = self.xz
+        coordinates = self.coordinates
         i = 0
         for c in self.chines:
-            yield xz[i : c + 1]
+            yield coordinates[i : c + 1]
             i = c
-        yield xz[i:]
+        yield coordinates[i:]
 
     def get_splines(self):
         """Get list with a B-spline through the points of each section"""
@@ -407,6 +403,84 @@ class Vertical(Chined):
         for spline in self.get_splines():
             result += spline.to_line()[1 if result else 0 :]
         return result
+
+
+class Vertical(PlaneCurve):
+    """Vertical section of lines plan: a curve with [x, z] points at constant y
+
+    At the center line, a frame stands for the bottom of that frame."""
+
+    def __init__(self, points=(), y=0.0):
+        """Create vertical
+
+        :param y: Distance from center line
+        """
+        super().__init__(points)
+        self.y = float(y)
+
+    @property
+    def xz(self):
+        """Coordinates of all points"""
+        return self.coordinates
+
+    def _get_crossing(self, frame):
+        if self.y == 0.0:
+            return [frame.x, frame.yz[0][1]]
+        return [frame.x, self._cross(frame, 0, self.y)]
+
+    def scale(self, factor):
+        """Scale the vertical. Frames aren't scaled
+
+        :param factor: Factor to scale y and z
+        """
+        self.y *= factor
+        self.points = [
+            p if isinstance(p, Frame) else [p[0], p[1] * factor] for p in self.points
+        ]
+
+
+class Waterline(PlaneCurve):
+    """Horizontal section of lines plan: a curve with [x, y] points at constant z"""
+
+    def __init__(self, points=(), z=0.0):
+        """Create waterline
+
+        :param z: Height above the base line
+        """
+        super().__init__(points)
+        self.z = float(z)
+
+    @property
+    def xy(self):
+        """Coordinates of all points"""
+        return self.coordinates
+
+    def _get_crossing(self, frame):
+        return [frame.x, self._cross(frame, 1, self.z)]
+
+    def scale(self, factor):
+        """Scale the waterline. Frames aren't scaled
+
+        :param factor: Factor to scale y and z
+        """
+        self.z *= factor
+        self.points = [
+            p if isinstance(p, Frame) else [p[0], p[1] * factor] for p in self.points
+        ]
+
+
+def get_branch(values):
+    """Get indices of the part of a line between its lowest and highest value
+
+    A line can have the same value at more than one place. In this part, that's only the
+    case when the line isn't smooth.
+
+    :param values: Array with one of the coordinates of the line
+    :return: Array with indices in the direction in which the value rises
+    """
+    low, high = int(np.argmin(values)), int(np.argmax(values))
+    step = 1 if high >= low else -1
+    return np.arange(low, high + step, step)
 
 
 class Line(Chined):

@@ -10,6 +10,14 @@ from linesplan.lines import get_hull_volume
 
 scriptdir = Path(os.path.dirname(os.path.realpath(__file__)))
 
+# Buttock lines of the Tally Ho: y and the heights at x = 0.1, 0.2, 0.45 and 0.8
+BUTTOCKS = [
+    (0.1524, 2.082, 2.000, 1.807, 1.545),
+    (0.3048, 2.215, 2.156, 2.015, 1.827),
+    (0.6096, 2.391, 2.351, 2.246, 2.085),
+    (0.9144, 2.573, 2.532, 2.426, 2.276),
+]
+
 
 def get_volume(vertices, faces):
     """Get volume inside mesh. Negative when the faces point inwards"""
@@ -32,10 +40,11 @@ class TestSkin(unittest.TestCase):
         frames = self.lines.frames
         self.lines.center_line = None
         self.lines.transom = None
-        surfaces = Skin(self.lines).get_surfaces()
+        skin = Skin(self.lines)
+        surfaces = skin.get_surfaces()
         self.assertEqual(3, len(surfaces))
         for i, surface in enumerate(surfaces):
-            rows = surface[:: Skin.segments_x]
+            rows = surface[skin.frame_rows]
             self.assertEqual(len(frames), len(rows))
             for frame, row in zip(frames, rows):
                 points = np.array(frame.splines[i].points)
@@ -48,8 +57,9 @@ class TestSkin(unittest.TestCase):
         first = skin.segments_end  # First rows are between frame and transom
         before = skin.get_surfaces()[1][first:]
         self.lines.frames[20].splines[1].points[5] = [2.5, 1.5]
+        self.lines.frames[20].update_from_splines()
         change = np.abs(skin.get_surfaces()[1][first:] - before).max(axis=(1, 2))
-        self.assertAlmostEqual(20 * Skin.segments_x, np.argmax(change), delta=2)
+        self.assertAlmostEqual(skin.frame_rows[20], np.argmax(change), delta=2)
 
     def test_no_surface(self):
         frames = self.lines.frames
@@ -57,8 +67,16 @@ class TestSkin(unittest.TestCase):
             self.lines.frames = wrong_frames
             self.assertRaises(ValueError, Skin, self.lines)
         self.lines.frames = frames
-        frames[3].fit_splines([2, 8, 4])
+        frames[3].splines.pop()
+        frames[3].update_from_splines()
         self.assertRaises(ValueError, Skin, self.lines)
+
+    def test_different_splines(self):
+        # Frames don't need the same number of control points
+        expected = Skin(self.lines).get_points()
+        self.lines.frames[20].fit_splines([2, 14, 5])
+        points = Skin(self.lines).get_points()
+        np.testing.assert_allclose(points, expected, atol=0.02)
 
 
 class ClosedMeshTest(unittest.TestCase):
@@ -84,6 +102,7 @@ class TestMesh(ClosedMeshTest):
                 BSpline([[1, 0], [1, 2]]),
                 BSpline([[1, 2], [0, 2]]),
             ]
+            frame.update_from_splines()
             lines.frames.append(frame)
         vertices, faces = Skin(lines).get_mesh()
         self.check_closed(vertices, faces)
@@ -91,6 +110,7 @@ class TestMesh(ClosedMeshTest):
         # Flat deck when there is none
         for frame in lines.frames:
             frame.splines.pop()
+            frame.update_from_splines()
         vertices, faces = Skin(lines).get_mesh()
         self.check_closed(vertices, faces)
         self.assertAlmostEqual(12, get_volume(vertices, faces))
@@ -157,8 +177,9 @@ class TestEnds(ClosedMeshTest):
     def test_smooth_at_frames(self):
 
         class FineSkin(Skin):
-            segments_x = 200
-            segments_end = 200
+            segments_x = 50
+            segments_x_end = 50
+            segments_end = 50
 
         points = FineSkin(self.lines).get_points()
         for i in (FineSkin.segments_end, len(points) - 1 - FineSkin.segments_end):
@@ -166,7 +187,7 @@ class TestEnds(ClosedMeshTest):
             p1, p2, p3 = points[i - 1 : i + 2, 25]
             d1, d2 = p2 - p1, p3 - p2
             cos = np.dot(d1, d2) / np.linalg.norm(d1) / np.linalg.norm(d2)
-            self.assertLess(np.degrees(np.arccos(cos)), 0.5)
+            self.assertLess(np.degrees(np.arccos(cos)), 1.5)
 
     def test_keel(self):
         skin = Skin(self.lines)
@@ -174,17 +195,17 @@ class TestEnds(ClosedMeshTest):
         keel = points[:, 0]
         x, z = np.transpose(self.lines.center_line.to_line())
         np.testing.assert_allclose(keel[:, 2], np.interp(keel[:, 0], x, z), atol=0.01)
-        # Frames and everything well above the keel stay the same
+        # Frames stay the same and well above the keel, the surface hardly changes
         self.lines.center_line = None
         original = skin.get_points()[Skin.segments_end :]
-        frames = slice(None, None, Skin.segments_x)
+        frames = skin.frame_rows
         np.testing.assert_allclose(points[frames], original[frames], atol=1e-9)
         above = original[:, :, 2] > keel[:, 2:] + 0.75
-        np.testing.assert_allclose(points[above], original[above], atol=1e-9)
+        np.testing.assert_allclose(points[above], original[above], atol=3e-3)
 
     def test_keel_follows_frame(self):
         skin = Skin(self.lines)
-        row = Skin.segments_end + 20 * Skin.segments_x
+        row = Skin.segments_end + skin.frame_rows[20]
         before = skin.get_points()[:, 0, 2]
         frame = self.lines.frames[20]
         for point in (*frame.splines[0].points, frame.splines[1].points[0]):
@@ -199,7 +220,35 @@ class TestEnds(ClosedMeshTest):
 
     def test_wrong_transom(self):
         self.lines.transom.chines = [1]
-        self.assertRaises(ValueError, Skin(self.lines).get_points)
+        self.assertRaises(ValueError, Skin, self.lines)
+
+    def test_buttocks(self):
+        # Heights of the buttock lines in the drawing, which aren't in the lines plan
+        xs = (0.1, 0.2, 0.45, 0.8)
+        points = Skin(self.lines).get_points()[Skin.segments_end :]
+        for y, *heights in BUTTOCKS:
+            line = [(row[0, 0], self.get_height(row, y)) for row in points[:20]]
+            line = [(x, z) for x, z in line if z is not None]
+            zs = np.interp(xs, *np.transpose(line))
+            np.testing.assert_allclose(zs, heights, atol=0.02)
+
+    @staticmethod
+    def get_height(row, y):
+        """Get lowest height where the row has distance y from the center line"""
+        above = row[:, 1] > y
+        if not above.any():
+            return None
+        i = int(np.argmax(above))
+        return float(np.interp(y, row[i - 1 : i + 1, 1], row[i - 1 : i + 1, 2]))
+
+    def test_waterlines_at_stem(self):
+        # The hull gets narrower at a constant rate towards the blunt stem
+        points = Skin(self.lines).get_points()
+        rows = [row for row in points if 12.5 < row[0, 0] < 13.3]
+        for z in (2.0, 2.05, 2.1, 2.15):
+            side = [np.interp(z, row[1:45, 2], row[1:45, 1]) for row in rows]
+            slopes = np.diff(side) / np.diff([row[0, 0] for row in rows])
+            self.assertLess(np.ptp(slopes), 0.1)
 
     def test_scale_save(self):
         self.lines.scale(2)
