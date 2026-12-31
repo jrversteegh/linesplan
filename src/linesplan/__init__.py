@@ -7,6 +7,7 @@ __author__ = metadata["Author"]
 
 from .lines import (
     BSpline,
+    DeckLine,
     Frame,
     Line,
     Lines,

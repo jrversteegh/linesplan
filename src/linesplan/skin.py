@@ -2,8 +2,10 @@
 
 import numpy as np
 from scipy import interpolate
+from scipy.spatial import cKDTree
 
 from .lines import Vertical, Waterline, get_branch
+from .triangulation import triangulate
 
 X, Y, Z = range(3)
 
@@ -11,35 +13,34 @@ X, Y, Z = range(3)
 class Skin:
     """Surface through the frames of a lines plan
 
-    Between the frames, waterlines guide the surface where it is steep and verticals
-    where it is flat. These cross the frames and end at the edges of the hull. Chines
-    are edges as well, so all frames need to have the same number of chines.
+    The surface consists of triangles between points on waterlines, where the hull is
+    steep, and on verticals, where it is flat. These curves cross the frames and end at
+    the edges of the hull. Chines are edges as well, so all frames need to have the same
+    number of chines.
 
     If the lines plan has a center line, the bottom of the surface follows it between
     the frames. Beyond the first and last frame, the surface continues to the transom
-    and the center line, if the lines plan has these.
+    and the center line, if the lines plan has these. On the center line, the lowest
+    chines end at the chines of the center line, the next at the chines of the deck line
+    and others where the deck line ends.
     """
 
-    # Number of segments between two frames, between the first or last two frames,
-    # between the first or last frame and the end of the hull, and along a frame
-    segments_x = 4
-    segments_x_end = 8
-    segments_end = 8
-    segments_yz = 64
-
-    # Number of guides along the largest dimension of the frames
-    guide_count = 25
+    # Number of segments of the edges between two frames and beyond the frames
+    segments_x = 16
+    segments_end = 64
 
     # Points on the end of the hull closer than this to the frame, are on the frame
     tolerance = 1e-3
 
-    # The guides need the edges at more positions than the resulting surface has
-    _fine_x = 4
+    # The surface follows waterlines, unless it is flatter than this (sine of the angle)
+    min_steepness = 0.42
 
-    def __init__(self, lines):
+    def __init__(self, lines, row_distance=None):
         """Create skin
 
         :param lines: Lines plan
+        :param row_distance: Distance between waterlines and between the points on these.
+            By default, there are 250 in the length of the hull
         :raises ValueError: When there is no surface through the frames
         """
         frames = lines.frames
@@ -53,358 +54,31 @@ class Skin:
             raise ValueError("Transom and frames don't have the same number of chines")
 
         self.lines = lines
+        self.row_distance = row_distance or float(np.ptp(xs)) / 250
         self._frame_xs = xs
         self._set_rows()
-        self._set_columns()
 
     def _set_rows(self):
-        """Set x positions at which to calculate the surface"""
+        """Set x positions at which to calculate the edges between the frames"""
         xs = self._frame_xs
-        rows = [xs[:1]]
-        for i in range(len(xs) - 1):
-            is_end = i in (0, len(xs) - 2)
-            segments = self.segments_x_end if is_end else self.segments_x
-            rows.append(np.linspace(xs[i], xs[i + 1], segments + 1)[1:])
-        self.xs = np.concatenate(rows)
-        self.frame_rows = np.searchsorted(self.xs, xs - 1e-9)
+        n = self.segments_x
+        self._xs = np.interp(np.arange((len(xs) - 1) * n + 1) / n, range(len(xs)), xs)
+        self._frame_rows = np.arange(len(xs)) * n
         # Move rows to the corners in the center line
         if self.lines.center_line:
-            others = np.setdiff1d(np.arange(len(self.xs)), self.frame_rows)
-            corners = [
-                self.lines.center_line.xz[c] for c in self.lines.center_line.chines
-            ]
-            for x, _ in corners:
+            others = np.setdiff1d(np.arange(len(self._xs)), self._frame_rows)
+            for c in self.lines.center_line.chines:
+                x = self.lines.center_line.xz[c][0]
                 if xs[0] < x < xs[-1] and np.abs(xs - x).min() > self.tolerance:
-                    i = others[np.argmin(np.abs(self.xs[others] - x))]
-                    if self.xs[i - 1] < x < self.xs[i + 1]:
-                        self.xs[i] = x
+                    i = others[np.argmin(np.abs(self._xs[others] - x))]
+                    if self._xs[i - 1] < x < self._xs[i + 1]:
+                        self._xs[i] = x
 
-        # Edges are calculated at more positions than the rest
-        count = len(self.xs) - 1
-        self._edge_xs = np.interp(
-            np.arange(count * self._fine_x + 1) / self._fine_x,
-            np.arange(count + 1),
-            self.xs,
-        )
         spline = interpolate.make_interp_spline(
             xs, np.eye(len(xs)), k=min(3, len(xs) - 1)
         )
-        self._lengthwise = spline(self._edge_xs)
+        self._lengthwise = spline(self._xs)
         self._end_slopes = spline(xs[[0, -1]], nu=1)
-
-    def _set_columns(self):
-        """Set relative positions in the sections at which to calculate the surface"""
-        sections = [list(frame.sections()) for frame in self.lines.frames]
-        lengths = []
-        for section in zip(*sections):
-            is_straight = all(len(line) == 2 for line in section)
-            length = max(_get_distances(np.asarray(line))[-1] for line in section)
-            lengths.append(0.0 if is_straight else length)
-        total = sum(lengths) or 1.0
-        self._counts = [
-            max(4, round(self.segments_yz * length / total)) if length else 1
-            for length in lengths
-        ]
-        self._chines = np.cumsum(self._counts)[:-1].tolist()
-
-    def get_points(self):
-        """Get array (length, girth, 3) with points on one side of the hull"""
-        frames = self._get_frames()
-        chines = self._chines
-        ends = [0, *chines, frames.shape[1] - 1]
-
-        loft = np.tensordot(self._lengthwise, frames, axes=1)
-        loft[:, :, Y] = np.maximum(loft[:, :, Y], 0.0)
-        loft[:, :, Z] += self._get_keel_shift(loft[:, :, Z])
-        slopes = np.tensordot(self._end_slopes, frames, axes=1)
-
-        # Collect the frames and ends of the hull that the guides cross, with their row
-        crossed = frames
-        rows = self.frame_rows
-        surface = loft
-        fine_rows = np.zeros(len(loft), dtype=bool)
-        fine_rows[:: self._fine_x] = True
-        stern, cut_off = self._get_stern(frames[0], chines)
-        if stern is not None:
-            if cut_off is not None:
-                self._follow_edge(loft, frames[:, chines[0]], cut_off, chines[0])
-            end = self._get_end(frames[0], slopes[0], stern)[::-1]
-            surface = np.concatenate((end, surface))
-            fine_rows = np.concatenate((np.ones(len(end), dtype=bool), fine_rows))
-            crossed = np.concatenate((stern[None], crossed))
-            rows = np.concatenate(([0], rows + len(end)))
-        bow = self._get_center_line(frames[-1], 1.0)
-        if bow is not None:
-            end = self._get_end(frames[-1], slopes[1], bow)
-            surface = np.concatenate((surface, end))
-            fine_rows = np.concatenate((fine_rows, np.ones(len(end), dtype=bool)))
-            crossed = np.concatenate((crossed, bow[None]))
-            rows = np.concatenate((rows, [rows[-1] + len(end)]))
-
-        points = surface[fine_rows]
-        edge_rows = np.flatnonzero(fine_rows)[rows]
-        for i, count in enumerate(self._counts):
-            if count > 1:
-                section = slice(ends[i], ends[i + 1] + 1)
-                edges = surface[:, [ends[i], ends[i + 1]]]
-                self._guide(points[:, section], crossed[:, section], edges, edge_rows)
-        points[rows] = crossed
-        return points
-
-    def _get_frames(self):
-        """Get points of the frames, at the same relative positions in each section"""
-        result = []
-        for frame in self.lines.frames:
-            line = []
-            for section, count in zip(frame.sections(), self._counts):
-                section = np.asarray(section, dtype=float)
-                at = np.linspace(0, 1, count + 1)
-                points = _interpolate_line(section, _get_fractions(section), at)
-                line.append(points[1 if line else 0 :])
-            yz = np.concatenate(line)
-            result.append(np.column_stack((np.full(len(yz), frame.x), yz)))
-        return np.array(result)
-
-    def _get_keel_shift(self, z):
-        """Get vertical shift that makes the bottom follow the center line
-
-        The frames don't shift. The shift only affects the surface close to the bottom.
-        """
-        center_line = self.lines.center_line
-        if not center_line:
-            return 0.0
-        points = np.asarray(center_line.to_line())
-        # Leave out the parts beyond the frames
-        xs = self._edge_xs
-        inside = (points[:, 0] > xs[0]) & (points[:, 0] < xs[-1])
-        if not inside.any():
-            return 0.0
-        first, last = np.flatnonzero(inside)[[0, -1]]
-        points = points[max(first - 1, 0) : last + 2]
-        if np.any(np.diff(points[:, 0]) <= 0.0):
-            return 0.0  # Center line has more than one height at the same position
-        shift = np.interp(xs, points[:, 0], points[:, 1]) - z[:, 0]
-        on_frames = self.frame_rows * self._fine_x
-        shift -= np.interp(xs, xs[on_frames], shift[on_frames])
-        return shift[:, None] * _get_influence(z - z[:, :1], shift)
-
-    def _follow_edge(self, loft, corners, edge, column):
-        """Move a chine near the stern to the edge of the transom
-
-        :param loft: Points between the frames. These are changed
-        :param corners: Points of the frames at the chine
-        :param edge: Points on the edge of the transom, between the first frames
-        :param column: Column of the chine
-        """
-        points = np.concatenate((corners, edge))[:, [X, Y]]
-        points = points[np.argsort(points[:, 0], kind="stable")]
-        distances = np.linalg.norm(np.diff(points, axis=0), axis=1)
-        points = points[np.concatenate(([True], distances > self.tolerance))]
-        line = np.asarray(Waterline(points.tolist()).to_line())
-        shift = np.interp(self._edge_xs, line[:, 0], line[:, 1])
-        shift -= loft[:, column, Y]
-        distances = np.cumsum(
-            np.linalg.norm(np.diff(loft[:, column:], axis=1), axis=2), axis=1
-        )
-        loft[:, column + 1 :, Y] += shift[:, None] * _get_influence(distances, shift)
-        loft[:, : column + 1, Y] += shift[:, None] * np.linspace(0, 1, column + 1)
-
-    def _guide(self, points, crossed, edges, edge_rows):
-        """Move points of a section of the surface to the waterlines and verticals
-
-        :param points: Points of the section. These are changed
-        :param crossed: Points of the section on the frames and the ends of the hull
-        :param edges: Points on the first and last edge of the section
-        :param edge_rows: Row in edges of every frame and end of the hull
-        """
-        changes = np.diff(points, axis=1)
-        changes = np.concatenate((changes[:, :1], changes, changes[:, -1:]), axis=1)
-        changes = np.abs(changes[:, 1:] + changes[:, :-1])
-        lengths = np.maximum(np.hypot(changes[:, :, Y], changes[:, :, Z]), 1e-12)
-        steepness = np.clip((changes[:, :, Z] / lengths - 0.5) / 0.4, 0.0, 1.0)
-        steepness = steepness**2 * (3 - 2 * steepness)
-
-        moves = {}
-        for axis, other, weight in ((Z, Y, steepness), (Y, Z, 1.0 - steepness)):
-            if weight.max() > 0.0:
-                moves[other] = weight * self._get_moves(
-                    points, crossed, edges, edge_rows, axis, other
-                )
-        for other, move in moves.items():
-            points[:, :, other] += move
-
-    def _get_moves(self, points, crossed, edges, edge_rows, axis, other):
-        """Get distance of points to the guides, in the plane of these guides
-
-        :param axis: Axis perpendicular to the guides: Z for waterlines, Y for verticals
-        :param other: Axis along which to get the distance
-        """
-        low, high = crossed[:, :, axis].min(), crossed[:, :, axis].max()
-        pitch = np.ptp(crossed[:, :, Y:], axis=(0, 1)).max() / self.guide_count
-        count = int(np.ceil((high - low) / pitch))
-        levels = low + (np.arange(count) + 0.5) * (high - low) / max(count, 1)
-
-        on_frames = _Crossings(crossed, levels, axis, other)
-        on_points = _Crossings(points, levels, axis, other)
-        distances = np.full(on_points.x.shape, np.nan)
-        for i, level in enumerate(levels):
-            crossings = np.column_stack((on_frames.x[:, i], on_frames.other[:, i]))
-            for first, last in _get_runs(on_frames.exists[:, i]):
-                line = crossings[first : last + 1].tolist()
-                ends = []
-                for row, step in ((first, -1), (last, 1)):
-                    end = None
-                    if 0 <= row + step < len(crossed):
-                        end = _find_end(
-                            edges[:, on_frames.edges[row]],
-                            edge_rows[row],
-                            edge_rows[row + step],
-                            level,
-                            axis,
-                        )
-                        end = None if end is None else end[[X, other]]
-                    elif len(line) > 1 and not self._is_frame(crossed[row]):
-                        end = np.array(line.pop(0 if step < 0 else -1))
-                    ends.append(end)
-                guide = self._get_guide(line, ends, level, axis)
-                if len(guide) < 2:
-                    continue
-                x = on_points.x[:, i]
-                on_guide = (
-                    on_points.exists[:, i] & (x >= guide[0, 0]) & (x <= guide[-1, 0])
-                )
-                distances[on_guide, i] = (
-                    np.interp(x[on_guide], guide[:, 0], guide[:, 1])
-                    - on_points.other[on_guide, i]
-                )
-        return on_points.spread(distances)
-
-    def _is_frame(self, points):
-        """Whether points are on the first or last frame instead of on the end"""
-        x = points[:, X]
-        return np.ptp(x) == 0.0 and x[0] in self._frame_xs[[0, -1]]
-
-    def _get_guide(self, crossings, ends, level, axis):
-        """Get points on waterline or vertical, in order of x position
-
-        The guide is a smooth curve through the frames. From there, it continues to the
-        ends of the hull. A sudden turn at the end doesn't affect the rest this way.
-
-        :param crossings: Points on the frames
-        :param ends: Point at either end of the guide, None if it ends at a frame
-        """
-        if axis == Z:
-            curve = Waterline(crossings, z=level)
-        else:
-            curve = Vertical(crossings, y=level)
-        result = np.asarray(crossings)
-        slopes = [None, None]
-        if len(crossings) > 1:
-            (spline,) = curve.get_splines()
-            result = np.asarray(spline.to_line())
-            directions = np.diff(spline.points, axis=0)[[0, -1]]
-            slopes = (directions[:, 1] / directions[:, 0]).tolist()
-        parts = [result]
-        for i, (end, slope) in enumerate(zip(ends, slopes)):
-            if end is None:
-                continue
-            start = result[-i]
-            change = end - start
-            if abs(change[0]) < self.tolerance:
-                continue
-            tangent = change
-            if slope is not None:
-                tangent = np.array([change[0], slope * change[0]])
-                tangent[1] = max(tangent[1], -start[1])
-            ts = np.linspace(0, 1, self.segments_end + 1)[1:, None]
-            part = start + tangent * ts + (change - tangent) * ts**2
-            parts.insert(0 if i == 0 else len(parts), part[::-1] if i == 0 else part)
-        return np.concatenate(parts)
-
-    def _get_end(self, start, slopes, end):
-        """Get surface between the first or last frame and the end of the hull
-
-        :param start: Points on the frame
-        :param slopes: Direction of the surface at the frame, per unit of x
-        :param end: Points on the end of the hull
-        """
-        is_close = np.linalg.norm(end - start, axis=1) < self.tolerance
-        end = np.where(is_close[:, None], start, end)
-        change = slopes * (end[:, :1] - start[:, :1])
-        # Don't cross the center line on the way to a sharp end
-        change[:, 1] = np.maximum(change[:, 1], -start[:, 1])
-        ts = np.linspace(0, 1, self.segments_end + 1)[1:, None, None]
-        return start + change * ts + (end - start - change) * ts**2
-
-    def _get_stern(self, frame, chines):
-        """Get points on the stern and the part of the transom before the first frame"""
-        transom = self.lines.transom
-        if transom:
-            return self._get_transom(frame, chines, transom)
-        return self._get_center_line(frame, -1.0), None
-
-    def _get_transom(self, frame, frame_chines, transom):
-        """Get points on the transom that correspond with those on the first frame"""
-        x = frame[0, 0]
-        points = np.asarray(transom.xyz, dtype=float)
-        chines = list(transom.chines)
-        cut_off = None
-        if points[0, 0] > x:
-            # Bottom is before the first frame. Cut it off and start at the center line
-            i = int(np.argmax(points[:, 0] <= x))
-            if points[i, 0] > x or not chines or i <= chines[0]:
-                raise ValueError("First frame should be before the transom")
-            cut = _interpolate_at(points[i - 1], points[i], x)
-            cut_off = points[chines[0] : i]
-            points = np.concatenate(([cut * [1.0, 0.0, 1.0], cut], points[i:]))
-            chines = [1] + [c - i + 2 for c in chines[1:]]
-
-        result = []
-        frame_ends = [0, *frame_chines, len(frame) - 1]
-        ends = [0, *chines, len(points) - 1]
-        for i in range(len(ends) - 1):
-            on_frame = _get_fractions(frame[frame_ends[i] : frame_ends[i + 1] + 1])
-            section = points[ends[i] : ends[i + 1] + 1]
-            section = _interpolate_line(section, _get_fractions(section), on_frame)
-            result.append(section[1 if i else 0 :])
-        return np.concatenate(result), cut_off
-
-    def _get_center_line(self, frame, direction):
-        """Get points on the center line that correspond with those on a frame
-
-        :param frame: Points on the first or last frame
-        :param direction: Direction of the end of the hull: 1 for bow and -1 for stern
-        """
-        center_line = self.lines.center_line
-        if not center_line or np.all(frame[:, 1] == 0.0):
-            return None
-        points = np.array([[x, 0.0, z] for x, z in center_line.to_line()])
-        if direction > 0:
-            points = points[::-1]
-        # Points run from the top down now. Find the part beyond the frame
-        distances = (points[:, 0] - frame[0, 0]) * direction
-        count = int(np.argmax(distances <= 0.0)) if distances.min() <= 0.0 else 0
-        if count == 0:
-            return None
-        start = frame[0] * [1.0, 0.0, 1.0]
-        points = np.concatenate(([start], points[:count][::-1]))
-        # Connect at about the same height. The part of the distance that isn't
-        # vertical, keeps apart points at the same height
-        return _interpolate_line(
-            points, _get_fractions(points, 0.01), _get_fractions(frame, 0.01)
-        )
-
-    def get_surfaces(self):
-        """Get list of arrays (length, girth, 3) with points on one side of the hull
-
-        There is a surface for each section of the frames and one for the transom.
-        """
-        points = self.get_points()
-        ends = [0, *self._chines, points.shape[1] - 1]
-        result = [points[:, i : j + 1] for i, j in zip(ends[:-1], ends[1:])]
-        if self.lines.transom:
-            result.append(np.stack((points[0], points[0] * [1.0, 0.0, 1.0])))
-        return result
 
     def get_mesh(self):
         """Get closed mesh of the hull
@@ -415,84 +89,699 @@ class Skin:
 
         :return: Tuple of vertices and faces: a list of 3D points and a list with lists
             of vertex indices, counterclockwise when viewed from the outside
+        :raises ValueError: When the shape of the frames doesn't allow a closed mesh
         """
-        points = self.get_points()
-
-        # Both sides share the vertices on the center line. These are at the ends of
-        # the frames or, for a sharp bow or stern, the entire first or last frame.
-        on_center = points[:, :, 1] < 1e-6
-        shared = np.zeros_like(on_center)
-        for i in (0, -1):
-            shared[:, i] |= on_center[:, i].all()
-            shared[i, :] |= on_center[i, :].all()
-        points[shared, 1] = 0.0
-
-        # The end of the hull may start at the frame. Then, points there coincide
-        side = np.arange(shared.size).reshape(shared.shape)
-        coincide = np.linalg.norm(np.diff(points, axis=0), axis=2) < 1e-9
-        for i in range(1, len(points)):
-            side[i] = np.where(coincide[i - 1], side[i - 1], side[i])
-        is_shared = np.zeros(shared.size, dtype=bool)
-        is_shared[side[shared]] = True
-        other_side = np.where(is_shared[side], side, side + shared.size)
-
-        # Every row is a closed loop around the hull
-        loops = np.concatenate((side, other_side[:, ::-1]), axis=1)
-        next_loops = np.roll(loops, -1, axis=1)
-        quads = np.stack(
-            (loops[:-1], next_loops[:-1], next_loops[1:], loops[1:]), axis=-1
+        vertices, faces, count = [], [], 0
+        for points, triangles in self.get_patches():
+            vertices += [points, points * [1.0, -1.0, 1.0]]
+            faces += [triangles + count, triangles[:, ::-1] + count + len(points)]
+            count += 2 * len(points)
+        # Both sides and adjacent patches share the vertices on their edges. Adding zero
+        # makes negative zeros positive
+        vertices, index = np.unique(
+            np.concatenate(vertices) + 0.0, axis=0, return_inverse=True
         )
-        faces = quads.reshape(-1, 4).tolist()
-        for row, loop in ((0, loops[0, ::-1]), (-1, loops[-1])):
-            if not shared[row].all():
-                faces.append(loop.tolist())
-        faces = [list(dict.fromkeys(face)) for face in faces]
-        faces = [face for face in faces if len(face) > 2]
+        faces = index.reshape(-1)[np.concatenate(faces)]
 
-        # Only keep the vertices that are used
-        vertices = np.concatenate((points, points * [1.0, -1.0, 1.0])).reshape(-1, 3)
-        used = np.unique(np.concatenate(faces))
-        index = dict(zip(used.tolist(), range(len(used))))
-        return vertices[used].tolist(), [[index[v] for v in face] for face in faces]
+        # Remove triangles without area and those that are the same on both sides
+        corners = np.sort(faces, axis=1)
+        faces = faces[np.all(np.diff(corners, axis=1) > 0, axis=1)]
+        _, index, counts = np.unique(
+            np.sort(faces, axis=1), axis=0, return_inverse=True, return_counts=True
+        )
+        faces = faces[counts[index.reshape(-1)] == 1]
+        # In a closed mesh, every edge is used once in either direction
+        edges = np.concatenate((faces[:, :2], faces[:, 1:], faces[:, [2, 0]]))
+        keys = np.sort(edges @ [len(vertices), 1])
+        opposite = np.sort(edges @ [1, len(vertices)])
+        if np.any(np.diff(keys) == 0) or np.any(keys != opposite):
+            raise ValueError("Surface isn't closed")
+        used, faces = np.unique(faces, return_inverse=True)
+        return vertices[used].tolist(), faces.reshape(-1, 3).tolist()
+
+    def get_patches(self):
+        """Get list with the parts of the surface on one side of the hull
+
+        There is a patch for each section of the frames and one for each flat end.
+        Adjacent patches have the same points on the edge between them.
+
+        :return: List of tuples of arrays: points and triangles, which are three indices
+            of points, counterclockwise when viewed from the outside
+        """
+        frames = [_to_3d(frame) for frame in self.lines.frames]
+        self._is_open = [any(points[i, Y] > 1e-6 for points in frames) for i in (0, -1)]
+        frames = [
+            self._split(points, frame.chines)
+            for points, frame in zip(frames, self.lines.frames)
+        ]
+        edges, ends, frame_rows = self._get_edges(frames)
+        heights = np.concatenate(
+            [edges[:, :, Z].ravel()]
+            + [line[:, Z] for frame in frames for line in frame]
+        )
+        self._heights = np.arange(
+            heights.min() + 0.5 * self.row_distance, heights.max(), self.row_distance
+        )
+
+        sides = [self._sample(edges[:, i]) for i in range(edges.shape[1])]
+        samples = [[self._sample(line) for line in end] for end in ends]
+        result = []
+        for i in range(len(frames[0])):
+            boundary = _join(
+                sides[i], samples[1][i], sides[i + 1][::-1], samples[0][i][::-1]
+            )
+            if len(boundary) < 3:
+                continue
+            lines = [frame[i] for frame in frames]
+            pair = edges[:, [i, i + 1]]
+            if all(len(line) == 2 for line in lines):
+                result.append(self._get_straight_patch(boundary, pair))
+            else:
+                rows = frame_rows
+                if rows[0] > 0:
+                    lines, rows = [ends[0][i], *lines], [0, *rows]
+                if rows[-1] < len(edges) - 1:
+                    lines, rows = [*lines, ends[1][i]], [*rows, len(edges) - 1]
+                is_frame = [row in frame_rows for row in rows]
+                patch = self._get_patch(boundary, pair, lines, rows, is_frame)
+                result.append(patch)
+        for end, lines, direction in zip(ends, samples, (-1, 1)):
+            outline = _join(*end)
+            y, z = outline[:, Y], outline[:, Z]
+            if abs(np.sum(y * np.roll(z, -1) - z * np.roll(y, -1))) > 1e-6:
+                result.append(self._get_flat_end(outline, _join(*lines), direction))
+        return result
+
+    def _split(self, points, chines):
+        """Split points into sections. Adds a flat bottom and deck when there is none"""
+        ends = [0, *chines, len(points) - 1]
+        result = [points[i : j + 1].copy() for i, j in zip(ends[:-1], ends[1:])]
+        on_center = [1.0, 0.0, 1.0]
+        if self._is_open[0]:
+            result.insert(0, np.stack((points[0] * on_center, points[0])))
+        if self._is_open[1]:
+            result.append(np.stack((points[-1], points[-1] * on_center)))
+        result[0][0, Y] = result[-1][-1, Y] = 0.0
+        return result
+
+    def _get_edges(self, frames):
+        """Get edges of the sections, from stern to bow
+
+        :param frames: List with for each frame a list with the points of each section
+        :return: Tuple of array (length, edge, 3) with points on the edges, a list with
+            for either end of the hull the points of each section on that end and a list
+            with for each frame the row in the edges
+        """
+        corners = np.array(
+            [[s[0] for s in frame] + [frame[-1][-1]] for frame in frames]
+        )
+        edges = np.tensordot(self._lengthwise, corners, axes=1)
+        edges[:, :, Y] = np.maximum(edges[:, :, Y], 0.0)
+        edges[:, [0, -1], Y] = 0.0
+        edges[:, :, Z] += self._get_keel_shift(edges[:, :, Z])
+        self._follow_deck_line(edges)
+        slopes = np.tensordot(self._end_slopes, corners, axes=1)
+
+        rows = self._frame_rows
+        ends = [frames[0], frames[-1]]
+        parts = [edges]
+        if self.lines.transom:
+            ends[0], cut_off = self._get_transom(corners[0])
+            if cut_off is not None:
+                self._follow_transom(edges, corners, cut_off)
+            stern = np.array([s[0] for s in ends[0]] + [ends[0][-1][-1]])
+            stern = self._get_end(corners[0], slopes[0], stern)
+            self._follow_deck_line(stern, -1.0)
+        else:
+            stern = self._follow_center_line(corners[0], slopes[0], -1.0)
+            if stern is not None:
+                stern, ends[0] = stern
+        if stern is not None:
+            parts.insert(0, stern[::-1])
+            rows = rows + len(stern)
+        bow = self._follow_center_line(corners[-1], slopes[1], 1.0)
+        if bow is not None:
+            bow, ends[1] = bow
+            parts.append(bow)
+        return np.concatenate(parts), ends, rows.tolist()
+
+    def _get_keel_shift(self, z):
+        """Get vertical shift that makes the bottom follow the center line
+
+        The frames don't shift. The shift only affects edges close to the bottom.
+        """
+        center_line = self.lines.center_line
+        if not center_line:
+            return 0.0
+        points = np.asarray(center_line.to_line())
+        # Leave out the parts beyond the frames
+        xs = self._xs
+        inside = (points[:, 0] > xs[0]) & (points[:, 0] < xs[-1])
+        if not inside.any():
+            return 0.0
+        first, last = np.flatnonzero(inside)[[0, -1]]
+        points = points[max(first - 1, 0) : last + 2]
+        if np.any(np.diff(points[:, 0]) <= 0.0):
+            return 0.0  # Center line has more than one height at the same position
+        shift = np.interp(xs, points[:, 0], points[:, 1]) - z[:, 0]
+        rows = self._frame_rows
+        shift -= np.interp(xs, xs[rows], shift[rows])
+        reach = np.maximum(4.0 * np.abs(shift), 1e-9)[:, None]
+        return shift[:, None] * np.clip(1.0 - (z - z[:, :1]) / reach, 0.0, 1.0)
+
+    def _get_transom(self, corners):
+        """Get sections of the transom and the part of its edge before the first frame
+
+        :param corners: Ends of the sections of the first frame
+        """
+        x = corners[0, X]
+        points = np.asarray(self.lines.transom.xyz, dtype=float)
+        chines = list(self.lines.transom.chines)
+        cut_off = None
+        if points[0, X] > x:
+            # Bottom is before the first frame. Cut it off and start at the center line
+            i = int(np.argmax(points[:, X] <= x))
+            if points[i, X] > x or not chines or i <= chines[0]:
+                raise ValueError("First frame should be before the transom")
+            cut = _interpolate_at(points[i - 1], points[i], x)
+            cut_off = points[chines[0] : i]
+            points = np.concatenate(([cut * [1.0, 0.0, 1.0], cut], points[i:]))
+            chines = [1] + [c - i + 2 for c in chines[1:]]
+        result = self._split(points, chines)
+        for i, corner in enumerate(corners):
+            for section, j in ((i, 0), (i - 1, -1)):
+                if 0 <= section < len(result):
+                    if np.linalg.norm(result[section][j] - corner) < self.tolerance:
+                        result[section][j] = corner
+        return result, cut_off
+
+    def _follow_transom(self, edges, corners, cut_off):
+        """Move the first chine to the edge of the transom before the first frame
+
+        :param edges: Edges between the frames. These are changed
+        :param corners: Points of the frames on the edges
+        :param cut_off: Points on the edge of the transom
+        """
+        column = 2 if self._is_open[0] else 1
+        points = np.concatenate((corners[:, column], cut_off))[:, [X, Y]]
+        points = points[np.argsort(points[:, 0], kind="stable")]
+        line = np.asarray(Waterline(self._separate(points).tolist()).to_line())
+        edges[:, column, Y] = np.interp(self._xs, line[:, 0], line[:, 1])
+
+    def _separate(self, points):
+        """Leave out points that are too close to the previous one"""
+        distances = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        return points[np.concatenate(([True], distances > self.tolerance))]
+
+    def _get_end(self, start, slopes, end):
+        """Get edges between the first or last frame and the end of the hull
+
+        :param start: Points on the frame
+        :param slopes: Direction of the edges at the frame, per unit of x
+        :param end: Points on the end of the hull
+        """
+        tangent = slopes * (end[:, :1] - start[:, :1])
+        # Don't cross the center line on the way to a sharp end
+        tangent[:, Y] = np.maximum(tangent[:, Y], -start[:, Y])
+        ts = np.linspace(0, 1, self.segments_end + 1)[1:, None, None]
+        result = start + tangent * ts + (end - start - tangent) * ts**2
+        result[-1] = end
+        return result
+
+    def _get_deck(self, count):
+        """Get index of the deck line in a number of edges"""
+        return count - 2 if count > 2 else 1
+
+    def _follow_deck_line(self, edges, direction=0.0):
+        """Move the edge of the deck to the deck line
+
+        :param edges: Edges between the frames or from there to the end of the hull.
+            These are changed
+        :param direction: Direction of the end of the hull: 1 for bow and -1 for stern
+        """
+        if not self.lines.deck_line:
+            return
+        column = self._get_deck(edges.shape[1])
+        if direction == 0.0:
+            line = np.asarray(self.lines.deck_line.to_line())
+            if np.any(np.diff(line[:, X]) < 0.0):
+                return
+            for axis in (Y, Z):
+                values = np.interp(self._xs, line[:, X], line[:, axis])
+                is_known = (self._xs >= line[0, X]) & (self._xs <= line[-1, X])
+                edges[is_known, column, axis] = values[is_known]
+            return
+        line = self._get_beyond(self.lines.deck_line, direction)
+        if len(line) == 0:
+            return
+        # The end of the edge remains where it is
+        end = edges[-1, column].copy()
+        x = self._frame_xs[0 if direction < 0 else -1]
+        frame = self.lines.frames[0 if direction < 0 else -1]
+        start = np.array([x, *frame.yz[frame.get_deck_index()]])
+        line = np.concatenate((start[None], line))
+        line = line[: int(np.argmin(np.linalg.norm(line - end, axis=1))) + 1]
+        lengths = _get_distances(line)
+        ts = np.linspace(0, 1, len(edges) + 1)[1:]
+        line = np.column_stack(
+            [np.interp(ts * lengths[-1], lengths, c) for c in line.T]
+        )
+        edges[:, column] = line + (end - line[-1]) * ts[:, None] ** 2
+        edges[-1, column] = end
+
+    def _get_beyond(self, curve, direction):
+        """Get points of curve beyond the first or last frame, away from that frame"""
+        points = np.asarray(curve.to_line())[:: int(-direction)]
+        beyond = (points[:, 0] - self._frame_xs[0 if direction < 0 else -1]) * direction
+        beyond = beyond > self.tolerance
+        count = len(points) if beyond.all() else int(np.argmin(beyond))
+        return points[:count][::-1]
+
+    def _get_chines(self, curve, direction):
+        """Get chines of curve beyond the first or last frame, away from that frame"""
+        if not curve:
+            return []
+        x = self._frame_xs[0 if direction < 0 else -1]
+        points = curve.coordinates
+        chines = [points[c] for c in curve.chines[:: int(direction)]]
+        return [p for p in chines if (p[0] - x) * direction > self.tolerance]
+
+    def _follow_center_line(self, start, slopes, direction):
+        """Get edges between the first or last frame and the end of the center line
+
+        :param start: Points on the frame
+        :param slopes: Direction of the edges at the frame, per unit of x
+        :param direction: Direction of the end of the hull: 1 for bow and -1 for stern
+        :return: Tuple of the edges and a list with the points of each section on the
+            end. None when the hull already ends at the frame
+        """
+        center_line, deck_line = self.lines.center_line, self.lines.deck_line
+        if not center_line or np.all(start[:, Y] < 1e-6):
+            return None
+        points = self._get_beyond(center_line, direction)
+        if len(points) == 0:
+            return None
+        points = np.insert(points, 1, 0.0, axis=1)
+        points = np.concatenate((start[:1], points))
+        top = len(points) - 1
+
+        # The end of the hull follows the center line up and, if the deck line has
+        # chines, the deck line from there
+        path = points
+        chines = [
+            int(np.argmin(np.linalg.norm(points - [x, 0.0, z], axis=1)))
+            for x, z in self._get_chines(center_line, direction)
+        ]
+        last = top
+        deck_chines = self._get_chines(deck_line, direction)[::-1]
+        if deck_chines:
+            deck_end = self._get_beyond(deck_line, direction)[::-1]
+            deck_end[0] = points[-1]
+            stops = [
+                int(np.argmin(np.linalg.norm(deck_end - p, axis=1)))
+                for p in deck_chines
+            ]
+            path = np.concatenate((points, deck_end[1 : stops[-1] + 1]))
+            chines += [top + stop for stop in stops]
+            last = len(path) - 1
+
+        count = len(start)
+        deck = self._get_deck(count)
+        stops = [last] * count
+        stops[1:deck] = (chines + stops)[: deck - 1]
+        stops[0] = min(stops[1], top)
+        stops[-1] = top
+        ends = path[stops]
+
+        ts = np.linspace(0, 1, self.segments_end + 1)[1:]
+        result = self._get_end(start, slopes, ends)
+        lengths = _get_distances(points)
+        for i in range(deck):
+            # Follow the center line. The distance to it changes gradually
+            length = lengths[min(stops[i], top)]
+            line = np.column_stack(
+                [np.interp(ts * length, lengths, c) for c in points.T]
+            )
+            offset = start[i] - start[0]
+            change = ends[i] - line[-1] - offset
+            slope = (points[1, X] - points[0, X]) / lengths[1] * length
+            tangent = (slopes[i] - slopes[0]) * slope
+            limit = abs(offset[Y]) + abs(change[Y])
+            tangent[Y] = np.clip(tangent[Y], -min(offset[Y], limit), limit)
+            t = ts[:, None]
+            result[:-1, i] = (
+                line + offset + tangent * t + (change - tangent) * t**2
+            )[:-1]
+        self._follow_deck_line(result, direction)
+        sections = [
+            path[i : j + 1] if j >= i else path[j : i + 1][::-1]
+            for i, j in zip(stops[:-1], stops[1:])
+        ]
+        return result, sections
+
+    def _sample(self, line):
+        """Get points on a line, at the corners and where it crosses waterlines
+
+        Between these, there are more points where the distance is large.
+        """
+        distances = _get_distances(line)
+        line = line[np.concatenate(([True], np.diff(distances) > 1e-9))]
+        distances = _get_distances(line)
+        if len(line) < 2:
+            return line
+        if line[0].tolist() > line[-1].tolist():
+            return self._sample(line[::-1])[::-1]  # Same points in either direction
+        directions = np.diff(line, axis=0) / np.diff(distances)[:, None]
+        turns = np.sum(directions[1:] * directions[:-1], axis=1)
+        corners = np.flatnonzero(turns < np.cos(np.radians(20.0))) + 1
+        corners = distances[[0, *corners, len(line) - 1]]
+
+        z = line[:, Z, None] - self._heights
+        i, level = np.nonzero(z[:-1] * z[1:] < 0.0)
+        fractions = z[i, level] / (z[i, level] - z[i + 1, level])
+        crossings = np.sort(distances[i] + fractions * np.diff(distances)[i])
+
+        result = [0.0]
+        for start, end in zip(corners[:-1], corners[1:]):
+            margin = min(0.5 * self.row_distance, 0.5 * (end - start))
+            stops = crossings[(crossings > start + margin) & (crossings < end - margin)]
+            for stop in (*stops, end):
+                count = max(1, round((stop - result[-1]) / self.row_distance))
+                result += np.linspace(result[-1], stop, count + 1)[1:].tolist()
+        return np.column_stack([np.interp(result, distances, c) for c in line.T])
+
+    def _get_patch(self, boundary, edges, lines, rows, is_frame):
+        """Get points and triangles of a section of the surface
+
+        :param boundary: Points around the section, counterclockwise when viewed from
+            the inside of the hull
+        :param edges: Points on the first and last edge of the section
+        :param lines: Points of the section on the frames and the ends of the hull
+        :param rows: Row in the edges of each of these
+        :param is_frame: Whether each of these is a frame
+        """
+        points = []
+        for axis, other, limits in (
+            (Z, Y, (self.min_steepness, 2.0)),
+            (Y, Z, (-1.0, self.min_steepness)),
+        ):
+            width = max(line[:, Y].max() for line in lines)
+            levels = self._heights
+            if axis == Y:
+                levels = np.arange(self.row_distance, width, self.row_distance)
+            crossings = _Crossings(lines, levels, axis, other)
+            for i, level in enumerate(levels):
+                for run in _get_runs(crossings.exists[:, i]):
+                    guide = self._get_guide(
+                        crossings, i, run, edges, rows, is_frame, axis
+                    )
+                    if len(guide) < 2:
+                        continue
+                    line = np.empty((len(guide), 3))
+                    line[:, X], line[:, axis], line[:, other] = (
+                        guide[:, 0],
+                        level,
+                        guide[:, 1],
+                    )
+                    line = self._divide(line)
+                    steepness = np.interp(
+                        line[:, X],
+                        crossings.x[run[0] : run[1] + 1, i],
+                        crossings.steepness[run[0] : run[1] + 1, i],
+                    )
+                    is_used = (steepness >= limits[0]) & (steepness < limits[1])
+                    points.append((axis, line[is_used]))
+        waterlines = [line for axis, line in points if axis == Z]
+        verticals = [line for axis, line in points if axis == Y]
+        inside = self._keep_distance(_stack(waterlines), boundary, True)
+        others = self._keep_distance(_stack(verticals), boundary, True)
+        inside = np.concatenate((inside, self._keep_distance(others, inside)))
+
+        direction = _get_direction(lines)
+        vertices = np.concatenate((boundary, inside))
+        flat = np.column_stack((vertices[:, X], vertices[:, Y:] @ direction))
+        triangles = triangulate(flat[: len(boundary)], flat[len(boundary) :])
+        return vertices, triangles[:, ::-1]
+
+    def _get_straight_patch(self, boundary, edges):
+        """Get points and triangles between two edges with straight lines between them"""
+        direction = np.sum(edges[:, 1] - edges[:, 0], axis=0)[Y:]
+        direction /= np.linalg.norm(direction)
+        # Unroll the surface, as it can be steep in the length of the hull
+        normal = np.array([-direction[1], direction[0]])
+        steps = np.diff(edges, axis=0)
+        steps = np.hypot(steps[:, :, X], steps[:, :, Y:] @ normal).mean(axis=1)
+        lengths = np.concatenate(([0.0], np.cumsum(steps)))
+        across = edges[:, :, Y:] @ direction
+
+        axis = Z if abs(direction[1]) > abs(direction[0]) else Y
+        values = edges[:, :, axis]
+        levels = self._heights
+        if axis == Y:
+            levels = np.arange(self.row_distance, values.max(), self.row_distance)
+        inside, flat = [], []
+        size = values[:, 1] - values[:, 0]
+        size = np.where(np.abs(size) < 1e-9, 1e-9, size)
+        for level in levels:
+            at = (level - values[:, 0]) / size
+            for first, last in _get_runs((at > 0.0) & (at < 1.0)):
+                run = slice(first, last + 1)
+                t = at[run, None]
+                line = edges[run, 0] * (1 - t) + edges[run, 1] * t
+                v = across[run, 0] * (1 - t[:, 0]) + across[run, 1] * t[:, 0]
+                line = self._divide(np.column_stack((line, lengths[run], v)))
+                inside.append(line[:, :3])
+                flat.append(line[:, 3:])
+        inside, flat = _stack(inside), _stack(flat, 2)
+        is_used = self._has_distance(inside, boundary, True)
+
+        # Points on the boundary that aren't on an edge, are on the first or last row
+        distances, positions = zip(*(_project(boundary, edges[:, i]) for i in (0, 1)))
+        on_edge = np.argmin(distances, axis=0), np.arange(len(boundary))
+        rows = np.array(positions)[on_edge]
+        rows = np.where(
+            np.array(distances)[on_edge] < 1e-9,
+            np.interp(rows, np.arange(len(lengths)), lengths),
+            np.where(rows > 0.5 * len(lengths), lengths[-1], lengths[0]),
+        )
+        flat_boundary = np.column_stack((rows, boundary[:, Y:] @ direction))
+        triangles = triangulate(flat_boundary, flat[is_used])
+        return np.concatenate((boundary, inside[is_used])), triangles[:, ::-1]
+
+    def _get_flat_end(self, outline, samples, direction):
+        """Get points and triangles of the transom or the first or last frame
+
+        :param outline: Points around one side, from the bottom up
+        :param samples: Points of the surface on this outline
+        :param direction: Direction of the end of the hull: 1 for bow and -1 for stern
+        """
+        order = np.argsort(outline[:, Z], kind="stable")
+        heights, xs = outline[order, Z], outline[order, X]
+        zs = np.linspace(outline[-1, Z], outline[0, Z], 50)
+        center = np.column_stack((np.interp(zs, heights, xs), np.zeros(len(zs)), zs))
+        center[[0, -1]] = outline[[-1, 0]]
+        center = self._sample(center)
+        boundary = _join(samples, center)
+
+        inside = []
+        polygon = np.concatenate((outline, outline[:1]))
+        for z in self._heights:
+            above = polygon[:, Z] > z
+            i = np.flatnonzero(above[1:] != above[:-1])
+            a, b = polygon[i], polygon[i + 1]
+            ys = a[:, Y] + (b - a)[:, Y] * (z - a[:, Z]) / (b - a)[:, Z]
+            ys = np.sort(ys)
+            for start, end in zip(ys[::2], ys[1::2]):
+                x = float(np.interp(z, heights, xs))
+                inside.append(self._divide(np.array([[x, start, z], [x, end, z]])))
+        inside = self._keep_distance(_stack(inside), boundary, True)
+        vertices = np.concatenate((boundary, inside))
+        # Where the outline is on the center line, keep them apart in the triangulation
+        flat = boundary[:, Y:].copy()
+        flat[len(boundary) - len(center) + 1 :, 0] -= 1e-4 * self.row_distance
+        triangles = triangulate(flat, inside[:, Y:])
+        return vertices, triangles[:, ::direction]
+
+    def _get_guide(self, crossings, index, run, edges, rows, is_frame, axis):
+        """Get points on waterline or vertical, in order of x position
+
+        :param crossings: Crossings of the curves with the frames and ends of the hull
+        :param index: Index of the curve in the crossings
+        :param run: First and last row in the crossings
+        """
+        first, last = run
+        line = np.column_stack((crossings.x[:, index], crossings.other[:, index]))
+        line = line[first : last + 1].tolist()
+        ends = []
+        for row, step in ((first, -1), (last, 1)):
+            end = None
+            if 0 <= row + step < len(rows):
+                end = _find_end(
+                    edges[:, crossings.edges[row]],
+                    rows[row],
+                    rows[row + step],
+                    crossings.levels[index],
+                    axis,
+                )
+                end = None if end is None else end[[X, Y if axis == Z else Z]]
+            elif len(line) > 1 and not is_frame[row]:
+                end = np.array(line.pop(0 if step < 0 else -1))
+            ends.append(end)
+        return self._get_curve(line, ends, axis)
+
+    def _get_curve(self, line, ends, axis):
+        """Get points on a smooth curve through the frames to the ends of the hull
+
+        Near a frame, the end can make a sudden turn. That shouldn't affect the rest of
+        the curve, so then it is a separate piece. The change to that is gradual.
+
+        :param line: Points on the frames
+        :param ends: Point at either end of the curve, None if it ends at a frame
+        :param axis: Axis perpendicular to the curve
+        """
+        line = np.array(line)
+        spacing = np.diff(self._frame_xs).mean()
+        weights = []
+        for i, end in enumerate(ends):
+            gap = 0.0 if end is None else (end[0] - line[-i, 0]) * (1 if i else -1)
+            if gap < self.tolerance:
+                ends[i] = None
+            weight = np.clip((gap / spacing - 0.25) / 0.5, 0.0, 1.0)
+            weights.append(weight**2 * (3 - 2 * weight))
+
+        cls = Waterline if axis == Z else Vertical
+        parts, slopes = [line], [None, None]
+        if len(line) > 1:
+            (spline,) = cls(line.tolist()).get_splines()
+            parts = [np.asarray(spline.to_line())]
+            directions = np.diff(spline.points, axis=0)[[0, -1]]
+            slopes = (directions[:, 1] / directions[:, 0]).tolist()
+        for i, (end, slope) in enumerate(zip(ends, slopes)):
+            if end is None:
+                continue
+            start = line[-i]
+            tangent = change = end - start
+            if slope is not None:
+                tangent = np.array([change[0], slope * change[0]])
+                if axis == Z:
+                    tangent[1] = max(tangent[1], -start[1])
+            ts = np.linspace(0, 1, 9)[1:, None]
+            part = start + tangent * ts + (change - tangent) * ts**2
+            parts.insert(i * len(parts), part if i else part[::-1])
+        result = np.concatenate(parts)
+        result[:, 0] = np.maximum.accumulate(result[:, 0])
+
+        whole = [line]
+        for i, (end, weight) in enumerate(zip(ends, weights)):
+            if end is not None and weight > 0.0:
+                whole.insert(i * len(whole), end[None])
+        if len(whole) == 1:
+            return result
+        whole = np.concatenate(whole)
+        whole = np.asarray(cls(whole.tolist()).to_line())
+        whole[:, 0] = np.maximum.accumulate(whole[:, 0])
+        xs = np.union1d(result[:, 0], whole[:, 0])
+        weight = np.interp(xs, xs[[0, -1]], weights)
+        separate = np.interp(xs, result[:, 0], result[:, 1])
+        whole = np.interp(xs, whole[:, 0], whole[:, 1])
+        # Beyond the whole curve is a piece with a sudden turn
+        return np.column_stack((xs, separate + weight * (whole - separate)))
+
+    def _divide(self, line):
+        """Get points at regular distances on a line, without its ends
+
+        :param line: Points. Other values may come after the coordinates
+        """
+        distances = _get_distances(line[:, :3])
+        count = max(1, round(distances[-1] / self.row_distance))
+        at = np.linspace(0.0, distances[-1], count + 1)[1:-1]
+        return np.column_stack([np.interp(at, distances, c) for c in line.T])
+
+    def _has_distance(self, points, others, is_polygon=False):
+        """Get which points aren't close to other points
+
+        :param is_polygon: Whether the other points are the corners of a polygon
+        """
+        if len(points) == 0 or len(others) == 0:
+            return np.ones(len(points), dtype=bool)
+        if is_polygon:
+            ts = np.arange(4)[:, None, None] / 4
+            others = others * (1 - ts) + np.roll(others, -1, axis=0) * ts
+        distances, _ = cKDTree(others.reshape(-1, 3)).query(points)
+        return distances > 0.6 * self.row_distance
+
+    def _keep_distance(self, points, others, is_polygon=False):
+        return points[self._has_distance(points, others, is_polygon)]
 
 
 class _Crossings:
-    """Crossings of rows of points with waterlines or verticals"""
+    """Crossings of lines around the hull with waterlines or verticals"""
 
-    def __init__(self, points, levels, axis, other):
+    def __init__(self, lines, levels, axis, other):
         self.levels = levels
-        self.values = points[:, :, axis]
-        self.branches = [get_branch(values) for values in self.values]
-        shape = (len(points), len(levels))
+        shape = (len(lines), len(levels))
         self.x, self.other = np.zeros(shape), np.zeros(shape)
+        self.steepness = np.ones(shape)
         self.exists = np.zeros(shape, dtype=bool)
-        self.edges = []  # Edges of the surface that the rows reach
-        last = points.shape[1] - 1
-        for i, branch in enumerate(self.branches):
-            values = np.maximum.accumulate(self.values[i, branch])
-            self.x[i] = np.interp(levels, values, points[i, branch, X])
-            self.other[i] = np.interp(levels, values, points[i, branch, other])
+        self.edges = []  # Edges of the surface that the lines reach
+        for i, line in enumerate(lines):
+            branch = get_branch(line[:, axis])
+            line = line[branch]
+            values = np.maximum.accumulate(line[:, axis])
             self.exists[i] = (levels >= values[0]) & (levels <= values[-1])
+            self.x[i] = np.interp(levels, values, line[:, X])
+            self.other[i] = np.interp(levels, values, line[:, other])
+            if len(line) > 1:
+                changes = np.abs(np.diff(line, axis=0))
+                lengths = np.maximum(np.hypot(changes[:, Y], changes[:, Z]), 1e-12)
+                segments = np.searchsorted(values, levels) - 1
+                segments = np.clip(segments, 0, len(changes) - 1)
+                self.steepness[i] = (changes[:, Z] / lengths)[segments]
             ends = (branch[0], branch[-1])
+            last = len(lines[i]) - 1
             self.edges.append([k for k, end in enumerate((0, last)) if end in ends])
 
-    def spread(self, distances):
-        """Interpolate distances at the crossings to all points. Edges don't move"""
-        result = np.zeros(self.values.shape)
-        last = result.shape[1] - 1
-        for i, branch in enumerate(self.branches):
-            known = ~np.isnan(distances[i])
-            levels, row = self.levels[known], distances[i, known]
-            values = np.maximum.accumulate(self.values[i, branch])
-            if branch[0] in (0, last):
-                levels = np.concatenate((values[:1], levels))
-                row = np.concatenate(([0.0], row))
-            if branch[-1] in (0, last):
-                levels = np.concatenate((levels, values[-1:]))
-                row = np.concatenate((row, [0.0]))
-            if len(levels):
-                result[i, branch] = np.interp(values, levels, row)
-        return result
+
+def _to_3d(frame):
+    yz = np.asarray(frame.yz, dtype=float).reshape(-1, 2)
+    if len(yz) < 2:
+        raise ValueError(f"Frame at x={frame.x} needs at least two points")
+    return np.column_stack((np.full(len(yz), frame.x), yz))
+
+
+def _get_direction(lines):
+    """Get direction in the plane of the frames, in which all lines go forward
+
+    :param lines: Points of a section on the frames and the ends of the hull
+    :return: Vector with y and z
+    """
+    total = np.sum([line[-1] - line[0] for line in lines], axis=0)[Y:]
+    segments = []
+    for line in lines:
+        distances = _get_distances(line)
+        at = np.linspace(0.0, distances[-1], 17)
+        points = np.column_stack([np.interp(at, distances, c) for c in line[:, Y:].T])
+        segments.append(np.diff(points, axis=0))
+    segments = np.concatenate(segments)
+    lengths = np.linalg.norm(segments, axis=1)
+    segments = segments[lengths > 1e-9] / lengths[lengths > 1e-9, None]
+    # Only use another direction than the average when that is necessary
+    angles = np.arctan2(total[1], total[0]) + np.radians(np.arange(-85, 86, 5))
+    directions = np.column_stack((np.cos(angles), np.sin(angles)))
+    progress = np.min(directions @ segments.T, axis=1)
+    middle = len(angles) // 2
+    return directions[middle if progress[middle] > 0.2 else np.argmax(progress)]
+
+
+def _join(*lines):
+    """Join lines to one. Leaves out points that are the same as the previous one"""
+    points = np.concatenate(lines)
+    is_new = np.any(points != np.roll(points, 1, axis=0), axis=1)
+    return points[is_new]
+
+
+def _stack(lines, size=3):
+    return np.concatenate([np.empty((0, size)), *lines])
 
 
 def _get_runs(exists):
@@ -519,33 +808,22 @@ def _find_end(edges, start, stop, level, axis):
     return None
 
 
-def _get_influence(distances, shift):
-    """Get how much points at a distance from an edge move along with that edge"""
-    reach = np.maximum(4.0 * np.abs(shift), 1e-9)
-    return np.clip(1.0 - distances / reach[:, None], 0.0, 1.0)
+def _project(points, line):
+    """Get distance of points to a line and their position on it, as fractional index"""
+    changes = np.diff(line, axis=0)
+    sizes = np.maximum(np.sum(changes**2, axis=1), 1e-30)
+    ts = np.sum((points[:, None] - line[None, :-1]) * changes, axis=2) / sizes
+    ts = np.clip(ts, 0.0, 1.0)
+    nearest = line[None, :-1] + changes * ts[:, :, None]
+    distances = np.linalg.norm(points[:, None] - nearest, axis=2)
+    index = np.argmin(distances, axis=1)
+    rows = np.arange(len(points))
+    return distances[rows, index], index + ts[rows, index]
 
 
 def _get_distances(line):
     lengths = np.linalg.norm(np.diff(line, axis=0), axis=1)
     return np.concatenate(([0.0], np.cumsum(lengths)))
-
-
-def _get_fractions(line, horizontal=None):
-    """Get position of points along a line, as fraction of its length
-
-    :param horizontal: When provided, use the height climbed instead of the length, plus
-        this fraction of the length
-    """
-    segments = np.diff(line, axis=0)
-    lengths = np.linalg.norm(segments, axis=1)
-    if horizontal is not None:
-        lengths = np.maximum(segments[:, 2], 0.0) + horizontal * lengths
-    result = np.concatenate(([0.0], np.cumsum(lengths)))
-    return result / result[-1] if result[-1] > 0.0 else result
-
-
-def _interpolate_line(line, positions, at):
-    return np.column_stack([np.interp(at, positions, c) for c in np.transpose(line)])
 
 
 def _interpolate_at(point1, point2, x):

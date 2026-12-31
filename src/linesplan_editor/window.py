@@ -12,6 +12,11 @@ from .hull_view import HullView
 
 FILE_FILTER = "Lines plan (*.json)"
 
+# Rows of triangles in the length of the hull. While dragging a point, there are fewer, so
+# the surface can follow the mouse
+ROW_COUNT = 200
+ROW_COUNT_DRAGGING = 80
+
 
 class MoveCommand(QtGui.QUndoCommand):
     """Move of a control point that can be undone"""
@@ -140,11 +145,18 @@ class Window(QtWidgets.QMainWindow):
         except ValueError:
             self._skin = None  # Only show the frames
         self._body_plan.set_frames(lines.frames)
-        self._hull_view.set_frames(lines.frames, self._get_surfaces())
+        self._hull_view.set_frames(lines.frames, self._get_patches())
         self._update_title()
 
-    def _get_surfaces(self):
-        return self._skin.get_surfaces() if self._skin else []
+    def _get_patches(self, row_count=ROW_COUNT):
+        if not self._skin:
+            return []
+        length = self._lines.frames[-1].x - self._lines.frames[0].x
+        self._skin.row_distance = length / row_count
+        try:
+            return self._skin.get_patches()
+        except ValueError:
+            return []  # Impossible shape, for example a frame that crosses itself
 
     def save(self):
         """Save to the current file"""
@@ -188,18 +200,18 @@ class Window(QtWidgets.QMainWindow):
             self.select(index)
         self._update_views()
 
-    def _update_views(self):
+    def _update_views(self, row_count=ROW_COUNT):
         frame = self._lines.frames[self._selected]
         self._body_plan.update_frame(self._selected, frame, get_control_points(frame))
         self._hull_view.update_frame(self._selected, frame)
-        self._hull_view.update_surfaces(self._get_surfaces())
+        self._hull_view.update_surface(self._get_patches(row_count))
 
     def _on_drag_started(self):
         self._before = get_control_points(self._lines.frames[self._selected])
 
     def _on_point_dragged(self, index, y, z):
         move_control_point(self._lines.frames[self._selected], index, (y, z))
-        self._update_views()
+        self._update_views(ROW_COUNT_DRAGGING)
 
     def _on_drag_finished(self):
         after = get_control_points(self._lines.frames[self._selected])

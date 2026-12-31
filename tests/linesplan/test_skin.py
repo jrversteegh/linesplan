@@ -7,6 +7,7 @@ import numpy as np
 
 from linesplan import BSpline, Frame, Lines, Skin, load_lines_plan
 from linesplan.lines import get_hull_volume
+from linesplan.triangulation import triangulate
 
 scriptdir = Path(os.path.dirname(os.path.realpath(__file__)))
 
@@ -21,13 +22,67 @@ BUTTOCKS = [
 
 def get_volume(vertices, faces):
     """Get volume inside mesh. Negative when the faces point inwards"""
-    vertices = np.asarray(vertices)
-    result = 0.0
-    for face in faces:
-        for i in range(1, len(face) - 1):
-            a, b, c = vertices[[face[0], face[i], face[i + 1]]]
-            result += np.dot(a, np.cross(b, c)) / 6.0
-    return result
+    a, b, c = np.asarray(vertices)[np.asarray(faces)].transpose(1, 0, 2)
+    return float(np.sum(a * np.cross(b, c))) / 6.0
+
+
+def get_ratios(points, triangles):
+    """Get longest edge divided by height of triangles"""
+    a, b, c = points[triangles].transpose(1, 0, 2)
+    longest = np.max(
+        [np.sum((p - q) ** 2, axis=1) for p, q in ((a, b), (b, c), (c, a))], 0
+    )
+    return longest / np.linalg.norm(np.cross(b - a, c - a), axis=1)
+
+
+def get_section(patch, axis, level):
+    """Get points where the edges of the triangles cross a plane, in order of height"""
+    points, triangles = patch
+    edges = np.concatenate((triangles[:, :2], triangles[:, 1:], triangles[:, [2, 0]]))
+    a, b = points[edges[:, 0]], points[edges[:, 1]]
+    crosses = (a[:, axis] - level) * (b[:, axis] - level) < 0
+    a, b = a[crosses], b[crosses]
+    t = (level - a[:, axis]) / (b[:, axis] - a[:, axis])
+    result = a + (b - a) * t[:, None]
+    return result[np.argsort(result[:, 2])]
+
+
+class TestTriangulate(unittest.TestCase):
+
+    def check(self, boundary, inside, area):
+        boundary = np.asarray(boundary, dtype=float)
+        points = np.concatenate((boundary, np.reshape(inside, (-1, 2))))
+        triangles = triangulate(boundary, inside)
+        a, b, c = points[triangles].transpose(1, 0, 2)
+        ab, ac = b - a, c - a
+        areas = (ab[:, 0] * ac[:, 1] - ab[:, 1] * ac[:, 0]) / 2
+        self.assertTrue(np.all(areas > 0))
+        self.assertAlmostEqual(area, areas.sum())
+        # Every segment of the boundary is the edge of one triangle
+        edges = Counter((t[i], t[i - 2]) for t in triangles.tolist() for i in range(3))
+        self.assertEqual({1}, set(edges.values()))
+        outside = {(i, j) for i, j in edges if (j, i) not in edges}
+        count = len(boundary)
+        self.assertEqual({(i, (i + 1) % count) for i in range(count)}, outside)
+
+    def test_square(self):
+        # With points on straight sides
+        boundary = [[0, 0], [1, 0], [2, 0], [2, 2], [1, 2], [0, 2], [0, 1]]
+        self.check(boundary, [], 4)
+        self.check(boundary, [[1, 1], [1.5, 0.5]], 4)
+
+    def test_concave(self):
+        self.check([[0, 0], [3, 0], [3, 3], [2, 3], [2, 1], [0, 1]], [[2.5, 0.5]], 5)
+
+    def test_missing_edge(self):
+        # Points close to the long edges, that would otherwise connect across these
+        boundary = [[0, 0], [4, 0], [4, 1], [2, 0.2], [0, 1]]
+        self.check(boundary, [[1, 0.05], [2, 0.05], [3, 0.05]], 2.4)
+
+    def test_crosses_itself(self):
+        boundary = np.array([[0, 0], [4, 0], [1, 1], [3, 1], [0, 0.5], [4, 0.5]])
+        with self.assertRaises(ValueError):
+            triangulate(boundary, [])
 
 
 class TestSkin(unittest.TestCase):
@@ -36,30 +91,26 @@ class TestSkin(unittest.TestCase):
         self.lines = load_lines_plan(scriptdir / "../data/tally_ho.json")
         self.lines.fit_splines()
 
-    def test_interpolates_frames(self):
-        frames = self.lines.frames
-        self.lines.center_line = None
-        self.lines.transom = None
-        skin = Skin(self.lines)
-        surfaces = skin.get_surfaces()
-        self.assertEqual(3, len(surfaces))
-        for i, surface in enumerate(surfaces):
-            rows = surface[skin.frame_rows]
-            self.assertEqual(len(frames), len(rows))
-            for frame, row in zip(frames, rows):
-                points = np.array(frame.splines[i].points)
-                np.testing.assert_allclose(row[:, 0], frame.x, atol=1e-9)
-                np.testing.assert_allclose(row[0, 1:], points[0], atol=1e-9)
-                np.testing.assert_allclose(row[-1, 1:], points[-1], atol=1e-9)
+    def test_follows_frames(self):
+        patches = Skin(self.lines).get_patches()
+        self.assertEqual(4, len(patches))  # Three sections and the transom
+        for i in (1, 3, 10, 22, 35, 43):
+            frame = self.lines.frames[i]
+            # Right beside the frame, as it isn't clear which edges cross it otherwise
+            section = get_section(patches[1], 0, frame.x + 1e-5)
+            yz = np.array(frame.yz)[frame.chines[0] : frame.chines[1] + 1]
+            y = np.interp(section[:, 2], yz[:, 1], yz[:, 0])
+            np.testing.assert_allclose(section[:, 1], y, atol=5e-3)
 
     def test_follows_changes(self):
         skin = Skin(self.lines)
-        first = skin.segments_end  # First rows are between frame and transom
-        before = skin.get_surfaces()[1][first:]
-        self.lines.frames[20].splines[1].points[5] = [2.5, 1.5]
-        self.lines.frames[20].update_from_splines()
-        change = np.abs(skin.get_surfaces()[1][first:] - before).max(axis=(1, 2))
-        self.assertAlmostEqual(skin.frame_rows[20], np.argmax(change), delta=2)
+        frame = self.lines.frames[20]
+        before = get_section(skin.get_patches()[1], 0, frame.x)
+        frame.splines[1].points[5][0] += 0.2
+        frame.update_from_splines()
+        after = get_section(skin.get_patches()[1], 0, frame.x)
+        change = np.interp(before[:, 2], after[:, 2], after[:, 1]) - before[:, 1]
+        self.assertGreater(change.max(), 0.05)
 
     def test_no_surface(self):
         frames = self.lines.frames
@@ -73,10 +124,39 @@ class TestSkin(unittest.TestCase):
 
     def test_different_splines(self):
         # Frames don't need the same number of control points
-        expected = Skin(self.lines).get_points()
+        x = self.lines.frames[20].x + 0.1
+        expected = get_section(Skin(self.lines).get_patches()[1], 0, x)
         self.lines.frames[20].fit_splines([2, 14, 5])
-        points = Skin(self.lines).get_points()
-        np.testing.assert_allclose(points, expected, atol=0.02)
+        section = get_section(Skin(self.lines).get_patches()[1], 0, x)
+        y = np.interp(expected[:, 2], section[:, 2], section[:, 1])
+        np.testing.assert_allclose(y, expected[:, 1], atol=0.02)
+
+    def test_shape_of_triangles(self):
+        for name in ("tally_ho", "grendel_sailer"):
+            with self.subTest(name=name):
+                lines = load_lines_plan(scriptdir / f"../data/{name}.json")
+                lines.fit_splines()
+                patches = Skin(lines).get_patches()
+                # The stem and keel of the Tally Ho are narrower than the row distance
+                if name == "tally_ho":
+                    patches = patches[1:]
+                ratios = np.concatenate([get_ratios(*patch) for patch in patches])
+                self.assertLess(np.mean(ratios > 3), 0.005)
+                self.assertLess(ratios.max(), 6)
+
+    def test_horizontal_rows(self):
+        # Almost all triangles on the side have one horizontal edge
+        points, triangles = Skin(self.lines).get_patches()[1]
+        z = points[triangles][:, :, 2]
+        rise = np.abs(z - np.roll(z, 1, axis=1)).min(axis=1)
+        self.assertGreater(np.mean(rise < 1e-6), 0.9)
+
+    def test_row_distance(self):
+        skin = Skin(self.lines)
+        counts = []
+        for skin.row_distance in (0.2, 0.1):
+            counts.append(sum(len(t) for _, t in skin.get_patches()))
+        self.assertAlmostEqual(4, counts[1] / counts[0], delta=0.6)
 
 
 class ClosedMeshTest(unittest.TestCase):
@@ -104,14 +184,14 @@ class TestMesh(ClosedMeshTest):
             ]
             frame.update_from_splines()
             lines.frames.append(frame)
-        vertices, faces = Skin(lines).get_mesh()
+        vertices, faces = Skin(lines, row_distance=0.1).get_mesh()
         self.check_closed(vertices, faces)
         self.assertAlmostEqual(12, get_volume(vertices, faces))
         # Flat deck when there is none
         for frame in lines.frames:
             frame.splines.pop()
             frame.update_from_splines()
-        vertices, faces = Skin(lines).get_mesh()
+        vertices, faces = Skin(lines, row_distance=0.1).get_mesh()
         self.check_closed(vertices, faces)
         self.assertAlmostEqual(12, get_volume(vertices, faces))
 
@@ -122,6 +202,7 @@ class TestMesh(ClosedMeshTest):
                 lines = load_lines_plan(scriptdir / f"../data/{name}.json")
                 lines.fit_splines()
                 lines.center_line = None
+                lines.deck_line = None
                 lines.transom = None
                 vertices, faces = Skin(lines).get_mesh()
                 self.check_closed(vertices, faces)
@@ -139,116 +220,151 @@ class TestEnds(ClosedMeshTest):
 
     def test_mesh(self):
         center_line, transom = self.lines.center_line, self.lines.transom
+        deck_line = self.lines.deck_line
         volumes = []
-        for self.lines.center_line, self.lines.transom in (
-            (None, None),
-            (center_line, None),
-            (None, transom),
-            (center_line, transom),
+        for ends in (
+            (None, None, None),
+            (center_line, None, None),
+            (None, None, transom),
+            (center_line, None, transom),
+            (center_line, deck_line, transom),
         ):
+            self.lines.center_line, self.lines.deck_line, self.lines.transom = ends
             vertices, faces = Skin(self.lines).get_mesh()
             self.check_closed(vertices, faces)
             volumes.append(get_volume(vertices, faces))
         self.assertEqual(min(volumes), volumes[0])
         self.assertEqual(max(volumes), volumes[-1])
 
-    def test_bow(self):
-        bow = Skin(self.lines).get_points()[-1]
-        np.testing.assert_allclose(bow[:, 1], 0, atol=1e-9)
-        top = self.lines.center_line.xz[-1]
-        np.testing.assert_allclose(bow[-1, [0, 2]], top, atol=1e-9)
-        # All points are on the stem, which rises monotonically
-        line = np.array(self.lines.center_line.to_line())
-        x, z = line[line[:, 0] > self.lines.frames[-2].x].T
-        np.testing.assert_allclose(np.interp(bow[:, 2], z, x), bow[:, 0], atol=2e-3)
+    def test_bulge_at_end(self):
+        # Last frame that is on the center line, except for a part of it
+        lines = load_lines_plan(scriptdir / "../data/grendel_sailer.json")
+        lines.fit_splines()
+        lines.frames[-1].splines[0].points[3][0] = 0.08
+        lines.frames[-1].update_from_splines()
+        self.check_closed(*Skin(lines, row_distance=0.1).get_mesh())
+
+    def test_not_closed(self):
+        # Frame that crosses itself
+        points = self.lines.frames[10].splines[1].points
+        points[1:-1] = points[-2:0:-1]
+        self.lines.frames[10].update_from_splines()
+        self.assertRaises(ValueError, Skin(self.lines, row_distance=0.2).get_mesh)
+
+    def get_stem(self):
+        """Get half width, x and z of the points on the edge of the stem face"""
+        points, _ = Skin(self.lines).get_patches()[0]
+        points = points[points[:, 0] > self.lines.frames[-1].x + 1e-3]
+        stem = np.array(self.lines.center_line.to_line())
+        stem = stem[stem[:, 0] > self.lines.frames[-2].x]
+        # All points are at the same position as the center line, seen from the side
+        distances = np.linalg.norm(points[:, None, ::2] - stem[None], axis=2)
+        self.assertLess(distances.min(axis=1).max(), 0.03)
+        return points[points[:, 1] > 1e-6]
+
+    def test_chine_to_deck_line(self):
+        width = self.lines.frames[-1].yz[1][0]
+        edge = self.get_stem()
+        np.testing.assert_allclose(edge[:, 1], width, atol=2e-3)
+        top = self.lines.deck_line.xyz[-2]
+        self.assertAlmostEqual(width, top[1])
+        self.assertLess(np.linalg.norm(edge - top, axis=1).min(), 1e-9)
+
+    def test_chine_to_end_of_deck_line(self):
+        self.lines.deck_line = None
+        edge = self.get_stem()
+        self.assertGreater(edge[:, 2].max(), 3.5)
+        order = np.argsort(edge[:, 2])
+        self.assertTrue(np.all(np.diff(edge[order, 1]) < 1e-3))
+        self.assertLess(edge[order[-1], 1], 3e-3)
+
+    def test_chine_to_center_line(self):
+        center_line = self.lines.center_line
+        center_line.add_chine(len(center_line) - 3)
+        z = center_line.xz[-3][1]
+        self.assertLess(self.get_stem()[:, 2].max(), z)
+        self.check_closed(*Skin(self.lines).get_mesh())
+
+    def test_deck_line(self):
+        # Points between the frames and beyond them
+        patch = Skin(self.lines).get_patches()[2]
+        line = np.array(self.lines.deck_line.to_line())
+        for x in (0.45, 7.0, 13.25, 13.6, 13.75):
+            section = get_section(patch, 0, x)
+            edge = section[np.argmax(section[:, 1])]
+            for axis in (1, 2):
+                expected = np.interp(x, line[:, 0], line[:, axis])
+                self.assertAlmostEqual(expected, edge[axis], delta=3e-3)
+        # Half width of the deck in the drawing
+        self.assertAlmostEqual(0.138, np.interp(13.613, *line[:, :2].T), delta=5e-3)
 
     def test_transom(self):
-        transom = self.lines.transom.xyz
-        stern = Skin(self.lines).get_points()[0]
-        np.testing.assert_allclose(stern[-1], transom[-1], atol=1e-9)
-        edge = transom[self.lines.transom.chines[1]]
-        self.assertLess(np.linalg.norm(stern - edge, axis=1).min(), 1e-9)
+        points, _ = Skin(self.lines).get_patches()[-1]
+        for point in (0, self.lines.transom.chines[1], -1):
+            point = self.lines.transom.xyz[point]
+            if point[0] < 0:
+                self.assertLess(np.linalg.norm(points - point, axis=1).min(), 1e-9)
         # The transom of the Tally Ho is flat, but not vertical
-        a = np.column_stack((stern[:, 2], np.ones(len(stern))))
-        (slope, start), *_ = np.linalg.lstsq(a, stern[:, 0], rcond=None)
+        a = np.column_stack((points[:, 2], np.ones(len(points))))
+        (slope, start), *_ = np.linalg.lstsq(a, points[:, 0], rcond=None)
         self.assertAlmostEqual(-1405 / 3700, slope, delta=1e-3)
-        np.testing.assert_allclose(a @ [slope, start], stern[:, 0], atol=1e-3)
+        np.testing.assert_allclose(a @ [slope, start], points[:, 0], atol=1e-3)
 
-    def test_smooth_at_frames(self):
-
-        class FineSkin(Skin):
-            segments_x = 50
-            segments_x_end = 50
-            segments_end = 50
-
-        points = FineSkin(self.lines).get_points()
-        for i in (FineSkin.segments_end, len(points) - 1 - FineSkin.segments_end):
-            # Halfway the side, where the ends are well away from the frame
-            p1, p2, p3 = points[i - 1 : i + 2, 25]
-            d1, d2 = p2 - p1, p3 - p2
-            cos = np.dot(d1, d2) / np.linalg.norm(d1) / np.linalg.norm(d2)
-            self.assertLess(np.degrees(np.arccos(cos)), 1.5)
-
-    def test_keel(self):
-        skin = Skin(self.lines)
-        points = skin.get_points()[Skin.segments_end : -Skin.segments_end]
-        keel = points[:, 0]
-        x, z = np.transpose(self.lines.center_line.to_line())
-        np.testing.assert_allclose(keel[:, 2], np.interp(keel[:, 0], x, z), atol=0.01)
-        # Frames stay the same and well above the keel, the surface hardly changes
-        self.lines.center_line = None
-        original = skin.get_points()[Skin.segments_end :]
-        frames = skin.frame_rows
-        np.testing.assert_allclose(points[frames], original[frames], atol=1e-9)
-        above = original[:, :, 2] > keel[:, 2:] + 0.75
-        np.testing.assert_allclose(points[above], original[above], atol=3e-3)
-
-    def test_keel_follows_frame(self):
-        skin = Skin(self.lines)
-        row = Skin.segments_end + skin.frame_rows[20]
-        before = skin.get_points()[:, 0, 2]
-        frame = self.lines.frames[20]
-        for point in (*frame.splines[0].points, frame.splines[1].points[0]):
-            point[1] -= 0.1
-        frame.update_from_splines()
-        change = skin.get_points()[:, 0, 2] - before
-        self.assertAlmostEqual(-0.1, change[row])
-        self.assertEqual(row, np.argmax(np.abs(change)))
-        # Neighbour frames stay where they are
-        for i in (-Skin.segments_x, Skin.segments_x):
-            self.assertAlmostEqual(0, change[row + i])
-
-    def test_wrong_transom(self):
-        self.lines.transom.chines = [1]
-        self.assertRaises(ValueError, Skin, self.lines)
+    def test_normals_at_stern(self):
+        # The direction of the surface changes gradually
+        points, triangles = Skin(self.lines).get_patches()[1]
+        a, b, c = points[triangles].transpose(1, 0, 2)
+        normals = np.cross(b - a, c - a)
+        normals /= np.linalg.norm(normals, axis=1)[:, None]
+        owners = {}
+        angles = []
+        for i, triangle in enumerate(triangles.tolist()):
+            for j in range(3):
+                other = owners.setdefault(frozenset((triangle[j], triangle[j - 1])), i)
+                if other != i and a[i, 0] < 1.2:
+                    angles.append(np.dot(normals[i], normals[other]))
+        angles = np.degrees(np.arccos(np.clip(angles, -1, 1)))
+        self.assertGreater(len(angles), 1000)
+        self.assertLess(np.max(angles), 10)
+        self.assertLess(np.percentile(angles, 99), 7)
 
     def test_buttocks(self):
         # Heights of the buttock lines in the drawing, which aren't in the lines plan
         xs = (0.1, 0.2, 0.45, 0.8)
-        points = Skin(self.lines).get_points()[Skin.segments_end :]
+        patch = Skin(self.lines).get_patches()[1]
         for y, *heights in BUTTOCKS:
-            line = [(row[0, 0], self.get_height(row, y)) for row in points[:20]]
-            line = [(x, z) for x, z in line if z is not None]
-            zs = np.interp(xs, *np.transpose(line))
-            np.testing.assert_allclose(zs, heights, atol=0.02)
+            section = get_section(patch, 1, y)
+            section = section[section[:, 0] < 1.5]
+            section = section[np.argsort(section[:, 0])]
+            z = np.interp(xs, section[:, 0], section[:, 2])
+            np.testing.assert_allclose(z, heights, atol=0.02)
 
-    @staticmethod
-    def get_height(row, y):
-        """Get lowest height where the row has distance y from the center line"""
-        above = row[:, 1] > y
-        if not above.any():
-            return None
-        i = int(np.argmax(above))
-        return float(np.interp(y, row[i - 1 : i + 1, 1], row[i - 1 : i + 1, 2]))
+    def test_keel(self):
+        x, z = np.transpose(self.lines.center_line.to_line())
+        points, _ = Skin(self.lines).get_patches()[0]
+        first, last = self.lines.frames[0].x, self.lines.frames[-1].x
+        is_keel = (points[:, 1] == 0) & (points[:, 0] > first) & (points[:, 0] < last)
+        keel = points[is_keel]
+        self.assertGreater(len(keel), 100)
+        np.testing.assert_allclose(keel[:, 2], np.interp(keel[:, 0], x, z), atol=0.01)
 
-    def test_waterlines_at_stem(self):
-        # The hull gets narrower at a constant rate towards the blunt stem
-        points = Skin(self.lines).get_points()
-        rows = [row for row in points if 12.5 < row[0, 0] < 13.3]
-        for z in (2.0, 2.05, 2.1, 2.15):
-            side = [np.interp(z, row[1:45, 2], row[1:45, 1]) for row in rows]
-            slopes = np.diff(side) / np.diff([row[0, 0] for row in rows])
-            self.assertLess(np.ptp(slopes), 0.1)
+    def test_keel_follows_frame(self):
+        skin = Skin(self.lines)
+        frame = self.lines.frames[20]
+        for point in (*frame.splines[0].points, frame.splines[1].points[0]):
+            point[1] -= 0.1
+        frame.update_from_splines()
+        points, _ = skin.get_patches()[0]
+        keel = points[points[:, 1] == 0]
+        keel = keel[np.argsort(keel[:, 0])]
+        for i in (19, 20, 21):
+            frame = self.lines.frames[i]
+            z = np.interp(frame.x, keel[:, 0], keel[:, 2])
+            self.assertAlmostEqual(frame.yz[0][1], z, delta=5e-3)
+
+    def test_wrong_transom(self):
+        self.lines.transom.chines = [1]
+        self.assertRaises(ValueError, Skin, self.lines)
 
     def test_scale_save(self):
         self.lines.scale(2)
@@ -258,6 +374,7 @@ class TestEnds(ClosedMeshTest):
         loaded = load_lines_plan(filename)
         for name, attribute, factors in (
             ("center_line", "xz", [1, 2]),
+            ("deck_line", "xyz", [1, 2, 2]),
             ("transom", "xyz", [1, 2, 2]),
         ):
             points = np.array(getattr(getattr(original, name), attribute))

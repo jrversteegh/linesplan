@@ -186,6 +186,16 @@ class TestCrossings(unittest.TestCase):
         )
         np.testing.assert_allclose(waterline.to_line()[-1], [3, 0], atol=1e-9)
 
+    def test_deck_line(self):
+        deck_line = DeckLine([*self.frames, [3, 0, 7]])
+        # Without deck, the side ends at the last point
+        self.assertEqual([2, 0, 6], deck_line.xyz[2])
+        for frame in self.frames:
+            frame.add_chine(2)
+        self.assertEqual([[0, 3, 3], [1, 3, 4], [2, 3, 5], [3, 0, 7]], deck_line.xyz)
+        deck_line.scale(2)
+        self.assertEqual([[2, 3, 5], [3, 0, 14]], deck_line.xyz[2:])
+
     def test_no_crossing(self):
         self.assertRaises(ValueError, lambda: Vertical(self.frames, y=3.5).xz)
         self.assertRaises(ValueError, lambda: Waterline(self.frames, z=-1).xy)

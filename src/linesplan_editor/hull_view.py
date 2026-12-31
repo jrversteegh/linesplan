@@ -26,30 +26,27 @@ class HullView(gl.GLViewWidget):
     def __init__(self):
         super().__init__()
         self.setBackgroundColor("w")
-        self._meshes = []
+        self._mesh = None
         self._lines = []
         self._selected = None
 
-    def set_frames(self, frames, surfaces):
+    def set_frames(self, frames, patches):
         """Show other frames"""
         self.clear()
         self._selected = None
         self._lines = [
             gl.GLLinePlotItem(antialias=True, glOptions="translucent") for _ in frames
         ]
-        self._meshes = []
-        for points in surfaces:
-            faces = _get_faces(*points.shape[:2])
-            for side in (1.0, -1.0):
-                mesh = gl.GLMeshItem(
-                    smooth=False, computeNormals=False, glOptions=SURFACE_OPTIONS
-                )
-                self._meshes.append((mesh, faces, side))
-                self.addItem(mesh)
+        self._mesh = None
+        if patches:
+            self._mesh = gl.GLMeshItem(
+                smooth=False, computeNormals=False, glOptions=SURFACE_OPTIONS
+            )
+            self.addItem(self._mesh)
         for i, (line, frame) in enumerate(zip(self._lines, frames)):
             self.addItem(line)
             self.update_frame(i, frame)
-        self.update_surfaces(surfaces)
+        self.update_surface(patches)
         self._look_at(frames)
 
     def _look_at(self, frames):
@@ -78,15 +75,24 @@ class HullView(gl.GLViewWidget):
             width=3 if selected else 1,
         )
 
-    def update_surfaces(self, surfaces):
-        """Update the surfaces after a change of a frame"""
-        for i, (mesh, faces, side) in enumerate(self._meshes):
-            points = surfaces[i // 2] * [1.0, side, 1.0]
-            mesh.setMeshData(
-                vertexes=points.reshape(-1, 3),
-                faces=faces,
-                vertexColors=_get_colors(points),
-            )
+    def update_surface(self, patches):
+        """Update the surface after a change of a frame
+
+        Without patches, the surface remains the same."""
+        if not self._mesh or not patches:
+            return
+        vertices, faces, colors, count = [], [], [], 0
+        for points, triangles in patches:
+            for side in (1.0, -1.0):
+                vertices.append(points * [1.0, side, 1.0])
+                faces.append(triangles + count)
+                colors.append(_get_colors(vertices[-1], triangles))
+                count += len(points)
+        self._mesh.setMeshData(
+            vertexes=np.concatenate(vertices),
+            faces=np.concatenate(faces),
+            vertexColors=np.concatenate(colors),
+        )
 
 
 def _get_frame_line(frame):
@@ -96,20 +102,21 @@ def _get_frame_line(frame):
     return np.column_stack((np.full(len(yz), frame.x), yz))
 
 
-def _get_faces(rows, columns):
-    """Get triangles of a grid of points"""
-    indices = np.arange(rows * columns).reshape(rows, columns)
-    a, b = indices[:-1, :-1].ravel(), indices[1:, :-1].ravel()
-    c, d = indices[1:, 1:].ravel(), indices[:-1, 1:].ravel()
-    return np.concatenate((np.column_stack((a, b, c)), np.column_stack((a, c, d))))
-
-
-def _get_colors(points):
-    """Get colors of a grid of points, shaded by the direction of the surface"""
-    normals = np.cross(np.gradient(points, axis=0), np.gradient(points, axis=1))
-    lengths = np.linalg.norm(normals, axis=2)
+def _get_colors(points, triangles):
+    """Get colors of points, shaded by the direction of the surface"""
+    a, b, c = points[triangles].transpose(1, 0, 2)
+    normals = np.cross(b - a, c - a)
+    normals = np.column_stack(
+        [
+            np.bincount(
+                triangles.ravel(), np.repeat(normals[:, i], 3), minlength=len(points)
+            )
+            for i in range(3)
+        ]
+    )
+    lengths = np.linalg.norm(normals, axis=1)
     lengths[lengths == 0.0] = 1.0
     light = np.abs(normals @ LIGHT) / lengths
-    colors = np.ones((points.shape[0] * points.shape[1], 4))
+    colors = np.ones((len(points), 4))
     colors[:, :3] = (0.45 + 0.55 * light).reshape(-1, 1) * HULL_COLOR
     return colors

@@ -309,6 +309,14 @@ class Frame(Chined):
         self.yz.pop(index)
         self.update_chines(index, -1)
 
+    def get_deck_index(self):
+        """Get index of the point where the side meets the deck
+
+        That's the last chine or, when there is no deck, the last point"""
+        if self.chines and self.yz[-1][0] < 1e-6:
+            return self.chines[-1]
+        return len(self.yz) - 1
+
     def __len__(self):
         """Number of points in the frame"""
         return len(self.yz)
@@ -325,8 +333,8 @@ class Frame(Chined):
         yield self.yz[i:]
 
 
-class PlaneCurve(Chined):
-    """Lengthwise curve in a plane: base of verticals and waterlines
+class Curve(Chined):
+    """Lengthwise curve: base of verticals, waterlines and the deck line
 
     Its points are either coordinates or frames. A frame stands for the point where the
     curve crosses that frame, so the curve follows the frame when that changes."""
@@ -366,7 +374,7 @@ class PlaneCurve(Chined):
         """Insert a point into the curve
 
         :param index: Position in point list to insert at
-        :param point: 2D coordinate of point to insert or a frame
+        :param point: Coordinates of point to insert or a frame
         :param chine: Whether the point is a chine point
         """
         self.points.insert(index, point)
@@ -405,7 +413,7 @@ class PlaneCurve(Chined):
         return result
 
 
-class Vertical(PlaneCurve):
+class Vertical(Curve):
     """Vertical section of lines plan: a curve with [x, z] points at constant y
 
     At the center line, a frame stands for the bottom of that frame."""
@@ -439,7 +447,7 @@ class Vertical(PlaneCurve):
         ]
 
 
-class Waterline(PlaneCurve):
+class Waterline(Curve):
     """Horizontal section of lines plan: a curve with [x, y] points at constant z"""
 
     def __init__(self, points=(), z=0.0):
@@ -466,6 +474,32 @@ class Waterline(PlaneCurve):
         self.z *= factor
         self.points = [
             p if isinstance(p, Frame) else [p[0], p[1] * factor] for p in self.points
+        ]
+
+
+class DeckLine(Curve):
+    """Edge of the deck: a curve with [x, y, z] points
+
+    A frame stands for the point where its side meets the deck. The deck line can
+    continue beyond the first and last frame, to the ends of the hull. Chines of the
+    frames that don't end elsewhere, continue to the chines of the deck line there."""
+
+    @property
+    def xyz(self):
+        """Coordinates of all points"""
+        return self.coordinates
+
+    def _get_crossing(self, frame):
+        return [frame.x, *frame.yz[frame.get_deck_index()]]
+
+    def scale(self, factor):
+        """Scale the deck line. Frames aren't scaled
+
+        :param factor: Factor to scale y and z
+        """
+        self.points = [
+            p if isinstance(p, Frame) else [p[0], p[1] * factor, p[2] * factor]
+            for p in self.points
         ]
 
 
@@ -528,18 +562,20 @@ class Line(Chined):
 class Lines:
     """Lines plan: a collection of frames
 
-    The optional center line and transom define the ends of the hull, beyond the first
-    and last frame:
+    The optional center line, transom and deck line define the ends of the hull, beyond
+    the first and last frame:
      - The center line runs from the top of the stern, along the keel, to the top of the
        stem. Between the frames and their references, it can have additional points.
      - The transom is one side of the outline of the stern. Like a frame, it runs from
        the center line at the bottom, along the deck edge, to the center line at the
        top. It has the same sections as the first frame, but doesn't have to be in a
-       plane."""
+       plane.
+     - The deck line runs from the stern to the stem, where it ends at the center line.
+       Like the center line, it can refer to frames."""
 
     center_line: Vertical = None
     transom: Line = None
-    deck_line: Line = None
+    deck_line: DeckLine = None
     chines: list[Line] = None
 
     def __init__(self, *args, **kwargs):
@@ -614,6 +650,8 @@ class Lines:
             frame.scale(factor)
         if self.center_line:
             self.center_line.scale(factor)
+        if self.deck_line:
+            self.deck_line.scale(factor)
         if self.transom:
             self.transom.xyz = [
                 [x, y * factor, z * factor] for x, y, z in self.transom.xyz
@@ -651,14 +689,15 @@ def load_lines_plan(filename):
                 ]
                 frame.check_splines()
             result.frames.append(frame)
-        if "center_line" in data:
-            result.center_line = Vertical(
-                [
+        for name, cls in (("center_line", Vertical), ("deck_line", DeckLine)):
+            if name in data:
+                points = [
                     _load_reference(p, result.frames) if isinstance(p, dict) else p
-                    for p in data["center_line"]["points"]
+                    for p in data[name]["points"]
                 ]
-            )
-            result.center_line.chines = data["center_line"]["chines"]
+                curve = cls(points)
+                curve.chines = data[name]["chines"]
+                setattr(result, name, curve)
         if "transom" in data:
             result.transom = Line(data["transom"]["xyz"])
             result.transom.chines = data["transom"]["chines"]
@@ -668,7 +707,7 @@ def load_lines_plan(filename):
 def _load_reference(point, frames):
     index = point["frame"]
     if index not in range(len(frames)):
-        raise ValueError(f"Center line refers to frame {index}, which doesn't exist")
+        raise ValueError(f"Line refers to frame {index}, which doesn't exist")
     return frames[index]
 
 
@@ -680,7 +719,7 @@ def save_lines_plan(lines, filename):
     :param filename: Filename to save the lines to
     """
     data = {"name": lines.name, "frames": []}
-    has_ends = lines.center_line or lines.transom
+    has_ends = lines.center_line or lines.transom or lines.deck_line
     if has_ends or any(frame.splines for frame in lines.frames):
         data = {"version": FORMAT_VERSION, **data}
     for frame in lines.frames:
@@ -692,16 +731,18 @@ def save_lines_plan(lines, filename):
                 for s in frame.splines
             ]
         data["frames"].append(frame_data)
-    if lines.center_line:
-        # Frames that were removed from the lines plan are saved as coordinates
-        indices = {id(frame): i for i, frame in enumerate(lines.frames)}
-        data["center_line"] = {
-            "points": [
-                {"frame": indices[id(point)]} if id(point) in indices else xz
-                for point, xz in zip(lines.center_line.points, lines.center_line.xz)
-            ],
-            "chines": lines.center_line.chines,
-        }
+    # Frames that were removed from the lines plan are saved as coordinates
+    indices = {id(frame): i for i, frame in enumerate(lines.frames)}
+    for name in ("center_line", "deck_line"):
+        curve = getattr(lines, name)
+        if curve:
+            data[name] = {
+                "points": [
+                    {"frame": indices[id(point)]} if id(point) in indices else xyz
+                    for point, xyz in zip(curve.points, curve.coordinates)
+                ],
+                "chines": curve.chines,
+            }
     if lines.transom:
         data["transom"] = {"xyz": lines.transom.xyz, "chines": lines.transom.chines}
     s = json.dumps(data, indent=2)
