@@ -1,0 +1,210 @@
+"""Main window of the editor"""
+
+from pathlib import Path
+
+from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
+
+from linesplan import load_lines_plan, save_lines_plan
+
+from .body_plan import BodyPlan
+from .control import get_control_points, move_control_point, set_control_points
+from .hull_view import HullView
+from .skin import Skin
+
+FILE_FILTER = "Lines plan (*.json)"
+
+
+class MoveCommand(QtGui.QUndoCommand):
+    """Move of a control point that can be undone"""
+
+    def __init__(self, window, index, before, after):
+        super().__init__()
+        self._window = window
+        self._index = index
+        self._before = before
+        self._after = after
+
+    def undo(self):
+        self._window.set_points(self._index, self._before)
+
+    def redo(self):
+        self._window.set_points(self._index, self._after)
+
+
+class Window(QtWidgets.QMainWindow):
+
+    def __init__(self):
+        super().__init__()
+        self._lines = None
+        self._filename = None
+        self._is_fitted = False
+        self._skin = None
+        self._selected = None
+        self._before = None
+
+        self._body_plan = BodyPlan()
+        self._body_plan.frame_clicked.connect(self.select)
+        self._body_plan.drag_started.connect(self._on_drag_started)
+        self._body_plan.point_dragged.connect(self._on_point_dragged)
+        self._body_plan.drag_finished.connect(self._on_drag_finished)
+        self._hull_view = HullView()
+        splitter = QtWidgets.QSplitter()
+        for view in (self._body_plan, self._hull_view):
+            view.setMinimumWidth(200)
+            splitter.addWidget(view)
+            splitter.setStretchFactor(splitter.indexOf(view), 1)
+        splitter.setSizes([10000, 10000])  # Equal widths
+        splitter.setChildrenCollapsible(False)
+        self.setCentralWidget(splitter)
+
+        self._undo_stack = QtGui.QUndoStack(self)
+        self._undo_stack.cleanChanged.connect(self._update_title)
+        self._create_menus()
+        self._update_title()
+        self.resize(1400, 800)
+
+    def _create_menus(self):
+        keys = QtGui.QKeySequence.StandardKey
+        file_menu = self.menuBar().addMenu("&File")
+        file_menu.addAction("&Open...", keys.Open, self._on_open)
+        self._save_action = file_menu.addAction("&Save", keys.Save, self.save)
+        self._save_as_action = file_menu.addAction(
+            "Save &as...", keys.SaveAs, self.save_as
+        )
+        file_menu.addAction("&Quit", keys.Quit, self.close)
+        edit_menu = self.menuBar().addMenu("&Edit")
+        for action, key in (
+            (self._undo_stack.createUndoAction(self, "&Undo"), keys.Undo),
+            (self._undo_stack.createRedoAction(self, "&Redo"), keys.Redo),
+        ):
+            action.setShortcut(key)
+            edit_menu.addAction(action)
+
+    def _update_title(self, *_):
+        has_file = self._filename is not None
+        self._save_action.setEnabled(has_file)
+        self._save_as_action.setEnabled(has_file)
+        name = f"{self._filename.name}[*] - " if has_file else ""
+        self.setWindowTitle(f"{name}Linesplan editor")
+        self.setWindowModified(not self._undo_stack.isClean())
+
+    def _show_error(self, message):
+        QtWidgets.QMessageBox.critical(self, "Linesplan editor", message)
+
+    def _confirm(self, message):
+        buttons = QtWidgets.QMessageBox.StandardButton
+        answer = QtWidgets.QMessageBox.question(
+            self, "Linesplan editor", message, buttons.Yes | buttons.No, buttons.No
+        )
+        return answer == buttons.Yes
+
+    def _confirm_discard(self):
+        return self._undo_stack.isClean() or self._confirm("Discard your changes?")
+
+    def closeEvent(self, event):
+        event.setAccepted(self._confirm_discard())
+
+    def _on_open(self):
+        if not self._confirm_discard():
+            return
+        filename, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, "Open lines plan", self._get_directory(), FILE_FILTER
+        )
+        if filename:
+            self.open_file(filename)
+
+    def _get_directory(self):
+        return str(self._filename.parent) if self._filename else ""
+
+    def open_file(self, filename):
+        """Open a lines plan. Fits splines to frames that don't have any"""
+        try:
+            lines = load_lines_plan(filename)
+            if not lines.frames:
+                raise ValueError("File has no frames")
+            to_fit = [frame for frame in lines.frames if not frame.splines]
+            if len(to_fit) == len(lines.frames):
+                lines.fit_splines()
+            else:
+                for frame in to_fit:
+                    frame.fit_splines()
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            self._show_error(f"Can't open {filename}:\n{e}")
+            return
+        self._lines = lines
+        self._filename = Path(filename)
+        self._is_fitted = bool(to_fit)
+        self._selected = None
+        self._undo_stack.clear()
+        try:
+            self._skin = Skin(lines.frames)
+        except ValueError:
+            self._skin = None  # Only show the frames
+        self._body_plan.set_frames(lines.frames)
+        self._hull_view.set_frames(lines.frames, self._get_surfaces())
+        self._update_title()
+
+    def _get_surfaces(self):
+        return self._skin.get_surfaces() if self._skin else []
+
+    def save(self):
+        """Save to the current file"""
+        if self._is_fitted and not self._confirm(
+            "This file contains measured points. Saving replaces these by points on "
+            "the splines. Replace them?"
+        ):
+            return
+        self._save(self._filename)
+
+    def save_as(self):
+        """Save to another file"""
+        filename, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save lines plan", str(self._filename), FILE_FILTER
+        )
+        if filename:
+            self._save(Path(filename))
+
+    def _save(self, filename):
+        try:
+            save_lines_plan(self._lines, filename)
+        except OSError as e:
+            self._show_error(f"Can't save {filename}:\n{e}")
+            return
+        self._filename = filename
+        self._is_fitted = False
+        self._undo_stack.setClean()
+        self._update_title()
+
+    def select(self, index):
+        """Select the frame to edit"""
+        self._selected = index
+        frame = self._lines.frames[index]
+        self._body_plan.select(index, frame, get_control_points(frame))
+        self._hull_view.select(index, frame)
+
+    def set_points(self, index, points):
+        """Set the control points of a frame"""
+        set_control_points(self._lines.frames[index], points)
+        if index != self._selected:
+            self.select(index)
+        self._update_views()
+
+    def _update_views(self):
+        frame = self._lines.frames[self._selected]
+        self._body_plan.update_frame(self._selected, frame, get_control_points(frame))
+        self._hull_view.update_frame(self._selected, frame)
+        self._hull_view.update_surfaces(self._get_surfaces())
+
+    def _on_drag_started(self):
+        self._before = get_control_points(self._lines.frames[self._selected])
+
+    def _on_point_dragged(self, index, y, z):
+        move_control_point(self._lines.frames[self._selected], index, (y, z))
+        self._update_views()
+
+    def _on_drag_finished(self):
+        after = get_control_points(self._lines.frames[self._selected])
+        if after != self._before:
+            self._undo_stack.push(
+                MoveCommand(self, self._selected, self._before, after)
+            )

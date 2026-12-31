@@ -9,6 +9,10 @@ classifiers = [
   "Development Status :: 3 - Alpha",
   "Programming Language :: Python :: 3.13"
 ]
+packages = [
+  { include = "linesplan", from = "src" },
+  { include = "linesplan_editor", from = "src" },
+]
 
 [tool.poetry.urls]
 Repository = "https://github.com/jrversteegh/linesplan"
@@ -21,6 +25,15 @@ pyparsing = "^3.1.2"
 matplotlib = "^3.8.4"
 numpy = ">=2.1,<3"
 scipy = "^1.13.0"
+pyside6-essentials = { version = "^6.8", optional = true }
+pyqtgraph = { version = ">=0.14,<0.15", optional = true }
+pyopengl = { version = ">=3.1.7", optional = true }
+
+[tool.poetry.extras]
+editor = ["pyside6-essentials", "pyqtgraph", "pyopengl"]
+
+[tool.poetry.scripts]
+linesplan-editor = "linesplan_editor.__main__:main"
 
 [tool.poetry.group.dev.dependencies]
 ipython = "^8.24.0"
