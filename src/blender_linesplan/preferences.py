@@ -154,7 +154,7 @@ class Preferences(AddonPreferences):
 
 
 def get_name():
-    return __package__.rsplit(".", maxsplit=1)[0]
+    return __package__
 
 
 def get_prefs():

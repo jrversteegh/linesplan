@@ -2,20 +2,25 @@ import copy
 
 import bpy
 
-from linesplan import Lines, load_lines_plan, save_lines_plan
+# Import linesplan only where it's used. It may not be installed yet and the add-on has
+# to load without it, because its preferences are used to install it.
 
 models = []
 
 
 class Model:
-    lines: Lines = None
+    lines = None
     frames = None
 
     def __init__(self, filename):
+        from linesplan import load_lines_plan
+
         self.lines = load_lines_plan(filename)
         self.setup_frames()
 
     def save(self, filename):
+        from linesplan import save_lines_plan
+
         save_lines_plan(self.lines, filename)
 
     def setup_frames(self):
@@ -67,7 +72,7 @@ def load_model(filename):
 
 def save_model(filename):
     if models:
-        models[0].save(filename)
+        models[-1].save(filename)
 
 
 def create_hull():
