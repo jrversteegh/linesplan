@@ -6,6 +6,7 @@ import sys
 import unittest
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 bpy = pytest.importorskip("bpy")
@@ -66,3 +67,48 @@ class TestCreateHull(unittest.TestCase):
     def test_nothing_loaded(self):
         with self.assertRaisesRegex(RuntimeError, "No linesplan loaded"):
             bpy.ops.object.linesplan_create_hull()
+
+
+class TestStl(unittest.TestCase):
+    """Creates .stl files for 3D printing in the test output directory"""
+
+    scale = 1 / 50
+
+    def create_stl(self, name):
+        filename = scriptdir / f"../output/{name}.stl"
+        filename.unlink(missing_ok=True)
+        model.load_model(scriptdir / f"../data/{name}.json")
+        hull = model.create_hull()
+        bpy.context.view_layer.update()
+        for obj in bpy.context.scene.objects:
+            obj.select_set(obj == hull)
+        # Model is in m, .stl files for printing are in mm
+        bpy.ops.wm.stl_export(
+            filepath=str(filename),
+            export_selected_objects=True,
+            global_scale=1000 * self.scale,
+        )
+        # Binary .stl: 80 bytes header, triangle count and for each triangle a normal,
+        # three vertices and two bytes of attributes
+        data = np.fromfile(filename, dtype=np.uint8)
+        count = int(data[80:84].view("<u4")[0])
+        triangles = data[84:].reshape(count, 50)[:, 12:48].copy().view("<f4")
+        return triangles.reshape(count, 3, 3).astype(float)
+
+    def check_stl(self, name, size):
+        triangles = self.create_stl(name)
+        points = triangles.reshape(-1, 3)
+        np.testing.assert_allclose(np.ptp(points, axis=0), size, atol=0.1)
+        # In a closed mesh, every edge is used once in either direction
+        corners = [[tuple(point) for point in triangle] for triangle in triangles]
+        edges = [(t[i], t[i - 2]) for t in corners for i in range(3)]
+        self.assertEqual(len(edges), len(set(edges)))
+        self.assertEqual(set(edges), {(b, a) for a, b in edges})
+        a, b, c = triangles.transpose(1, 0, 2)
+        self.assertGreater(np.sum(a * np.cross(b, c)), 0)  # Faces point outwards
+
+    def test_tally_ho(self):
+        self.check_stl("tally_ho", [268.2, 78.6, 71.5])
+
+    def test_grendel(self):
+        self.check_stl("grendel_sailer", [178.0, 51.0, 28.6])
