@@ -47,6 +47,34 @@ class TestBSpline(unittest.TestCase):
         points = [[0, 0], [1, 0], [1, 3]]
         self.assertEqual(points, BSpline(points, degree=1).to_line())
 
+    def test_fit(self):
+        original = BSpline([[0, 0], [1, 0], [2, 1], [2, 2], [1.5, 3], [1, 4]])
+        line = original.to_line()
+        distances = []
+        for count in (4, 8, 16):
+            spline = BSpline.fit(line, count)
+            self.assertEqual(count, len(spline.points))
+            self.assertEqual(line[0], spline.points[0])
+            self.assertEqual(line[-1], spline.points[-1])
+            distances.append(line_distance(line, spline.to_line()))
+        self.assertEqual(sorted(distances, reverse=True), distances)
+        self.assertLess(distances[-1], 0.003)
+
+    def test_fit_straight(self):
+        line = [[0.0, 1.0], [3.0, 1.0]]
+        self.assertEqual(line, BSpline.fit(line, 2).points)
+        # More control points than points in the line
+        expected = [[0, 1], [1, 1], [2, 1], [3, 1]]
+        np.testing.assert_allclose(BSpline.fit(line, 4).points, expected, atol=1e-9)
+
+    def test_fit_few_points(self):
+        line = [[0, 0], [1, 0.1], [2, 0.3], [3, 0.6]]
+        spline = BSpline.fit(line, 10)
+        self.assertLess(line_distance(line, spline.to_line()), 0.05)
+
+    def test_fit_no_length(self):
+        self.assertRaises(ValueError, BSpline.fit, [[1, 1], [1, 1]], 4)
+
     def test_invalid(self):
         points = [[0, 0], [1, 0], [2, 1]]
         for args in (
@@ -129,6 +157,33 @@ class TestFrameSplines(unittest.TestCase):
                 self.assertEqual(vars(s1), vars(s2))
         self.assertNotEqual(loaded.frames[0].yz, loaded.frames[1].yz)
 
+    def test_fit_splines(self):
+        lines = load_lines_plan(scriptdir / "../data/tally_ho.json")
+        original = copy.deepcopy(lines)
+        distances = lines.fit_splines()
+        self.assertEqual(3, len(distances))
+        self.assertEqual(0.0, distances[0])
+        self.assertLess(distances[1], 4e-3)
+        self.assertLess(distances[2], 5e-2)
+        for f1, f2 in zip(original.frames, lines.frames, strict=True):
+            self.assertEqual([2, 10, 4], [len(s.points) for s in f2.splines])
+            self.assertEqual(
+                [f1.yz[0], *(f1.yz[c] for c in f1.chines), f1.yz[-1]],
+                [f2.yz[0], *(f2.yz[c] for c in f2.chines), f2.yz[-1]],
+            )
+        for draft in (1.0, 1.5):
+            d1 = get_displacement(original.frames, draft)
+            d2 = get_displacement(lines.frames, draft)
+            self.assertAlmostEqual(1.0, d2 / d1, delta=1e-3)
+
+    def test_fit_splines_counts(self):
+        frame = Frame([[0, 0], [1, 0], [2, 1], [2, 2], [1, 3], [0, 3]])
+        frame.chines = [1, 5]  # Chine at last point gives a section without length
+        frame.fit_splines([2, 5])
+        self.assertEqual([2, 5], [len(s.points) for s in frame.splines])
+        self.assertRaises(ValueError, frame.fit_splines, [2])
+        self.assertRaises(ValueError, Frame().fit_splines)
+
     def test_load_invalid(self):
         filename = scriptdir / "../output/splines_invalid.json"
         self.lines.save(filename)
@@ -155,6 +210,13 @@ class TestFunctions(unittest.TestCase):
         self.frames = [Frame(frame, x=float(i)) for i in range(5)]
         for frame in self.frames:
             frame.chines.append(50)
+
+    def test_line_distance(self):
+        line1 = [[0, 0], [1, 0], [2, 0]]
+        line2 = [[0, 0], [1, 0.5], [1, 0.5], [2, 0]]
+        self.assertEqual(0, line_distance(line1, line1))
+        self.assertEqual(0.5, line_distance(line1, line2))
+        self.assertEqual(0.5, line_distance(line2, [[0, 0], [2, 0]]))
 
     def test_load_save(self):
         f1 = scriptdir / "../data/grendel_sailer.json"

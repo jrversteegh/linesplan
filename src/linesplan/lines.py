@@ -2,6 +2,7 @@ import copy
 import json
 import sys
 from bisect import bisect_left, insort_left
+from itertools import zip_longest
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -70,6 +71,10 @@ class BSpline(Object):
     # Number of line segments per knot span when converting to a line
     segments = 15
 
+    # Weight of the smoothness of the control points in a fit. Just enough to get a
+    # sane result where there are too few points to define the spline
+    smoothness = 0.01
+
     def __init__(self, points, degree=None, knots=None):
         """Create B-spline
 
@@ -107,6 +112,35 @@ class BSpline(Object):
             or self.knots[-self.degree - 1] != end
         ):
             raise ValueError("B-spline knots should be clamped at both ends")
+
+    @classmethod
+    def fit(cls, line, count=10):
+        """Create B-spline with uniform knots by least squares fit to a line
+
+        The spline starts and ends exactly at the outer points of the line.
+
+        :param line: Line (list of points) to fit
+        :param count: Number of control points
+        """
+        line = np.asarray(line, dtype=float)
+        lengths = np.linalg.norm(line[1:] - line[:-1], axis=1)
+        ts = np.concatenate(([0.0], np.cumsum(lengths)))
+        if ts[-1] == 0.0:
+            raise ValueError("Can't fit a B-spline to a line without length")
+        ts /= ts[-1]
+
+        points = np.zeros((count, line.shape[1]))
+        result = cls(points)
+        points[0], points[-1] = line[0], line[-1]
+        if count > 2:
+            a = interpolate.BSpline.design_matrix(ts, result.knots, result.degree)
+            smooth = np.diff(np.eye(count), 2, axis=0) * cls.smoothness
+            a = np.vstack((a.toarray(), smooth))
+            b = np.vstack((line, np.zeros((count - 2, line.shape[1]))))
+            b -= a[:, [0, -1]] @ points[[0, -1]]
+            points[1:-1] = np.linalg.lstsq(a[:, 1:-1], b, rcond=None)[0]
+        result.points = points.tolist()
+        return result
 
     def scale(self, factor):
         """Scale the spline
@@ -174,6 +208,37 @@ class Frame(Chined):
             yz += spline.to_line()[1:]
         self.yz = yz
         self.chines = chines
+
+    def fit_splines(self, counts=10):
+        """Create splines by fitting them to the sections of the frame
+
+        Points and chines of the frame are replaced by those of the splines.
+        Sections without length are ignored.
+
+        :param counts: Number of control points. Either a list with a number for each
+            section or a single maximum
+        :return: List with the largest distance between line and spline per section
+        """
+        self.update_from_splines()
+        sections = self._sections_to_fit()
+        if not sections:
+            raise ValueError(f"Frame at x={self.x} has no sections to fit")
+        if isinstance(counts, int):
+            counts = [_get_fit_count([len(s)], counts) for s in sections]
+        if len(counts) < len(sections):
+            raise ValueError(
+                f"Frame at x={self.x} has {len(sections)} sections, "
+                f"but only {len(counts)} numbers of control points were provided"
+            )
+        self.splines = [BSpline.fit(s, count) for s, count in zip(sections, counts)]
+        self.update_from_splines()
+        return [
+            line_distance(section, spline.to_line())
+            for section, spline in zip(sections, self.splines)
+        ]
+
+    def _sections_to_fit(self):
+        return [s for s in self.sections() if any(p != s[0] for p in s)]
 
     def check_splines(self):
         """Raise ValueError when the splines don't connect"""
@@ -367,6 +432,27 @@ class Lines:
                 frame.add_chine(len(frame) - 1)
                 frame.yz.append([0.0, frame.yz[-1][1]])
 
+    def fit_splines(self, counts=10):
+        """Create splines by fitting them to the sections of all frames
+
+        Corresponding sections get the same number of control points in all frames.
+        This number is limited by the frame that has the fewest points in the section.
+
+        :param counts: Number of control points. Either a list with a number for each
+            section or a single maximum
+        :return: List with the largest distance between line and spline per section
+        """
+        if isinstance(counts, int):
+            for frame in self.frames:
+                frame.update_from_splines()
+            sizes = [[len(s) for s in f._sections_to_fit()] for f in self.frames]
+            counts = [
+                _get_fit_count([size for size in section if size], counts)
+                for section in zip_longest(*sizes, fillvalue=0)
+            ]
+        distances = [frame.fit_splines(counts) for frame in self.frames]
+        return [max(section) for section in zip_longest(*distances, fillvalue=0.0)]
+
     @staticmethod
     def _close_splines(frame, margin):
         start = frame.splines[0].points[0]
@@ -559,6 +645,33 @@ def line_lengths(line):
     segments *= segments
     lengths = np.sqrt(segments[:, 0] + segments[:, 1])
     return list(lengths)
+
+
+def line_distance(line1, line2):
+    """Get largest distance between two lines, measured from the points of either line
+
+    :param line1: Line (list of points)
+    :param line2: Line (list of points)
+    """
+
+    def distance(points, line):
+        points, line = np.asarray(points, float), np.asarray(line, float)
+        segments = line[1:] - line[:-1]
+        vectors = points[:, None] - line[None, :-1]
+        squares = np.sum(segments**2, axis=1)
+        squares[squares == 0.0] = 1.0
+        fractions = np.clip(np.sum(vectors * segments, axis=2) / squares, 0.0, 1.0)
+        vectors -= fractions[:, :, None] * segments
+        return float(np.linalg.norm(vectors, axis=2).min(axis=1).max())
+
+    return max(distance(line1, line2), distance(line2, line1))
+
+
+def _get_fit_count(sizes, count):
+    """Get number of control points to fit to sections with the provided sizes"""
+    if max(sizes) == 2:
+        return 2  # Straight line
+    return min(count, max(4, min(sizes)))
 
 
 def get_waterline_points(frame, draft):
