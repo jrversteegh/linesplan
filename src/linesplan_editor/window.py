@@ -6,9 +6,9 @@ from pathlib import Path
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from linesplan import Lines, Skin, load_lines_plan, save_lines_plan
+from linesplan import Frame, Lines, Skin, Waterline, load_lines_plan, save_lines_plan
 
-from .action_panel import SIDES, Action, ActionPanel
+from .action_panel import SIDES, Action, ActionPanel, Status
 from .add_dialog import AddDialog
 from .control import (
     adjust_points,
@@ -68,7 +68,9 @@ class Window(QtWidgets.QMainWindow):
 
         self._plan_views = PlanViews()
         self._plan_views.step_clicked.connect(self._on_step_clicked)
-        self._action_panel = ActionPanel(self._create_actions())
+        self._action_panel = ActionPanel(
+            self._create_actions(), self._create_statuses()
+        )
         self._action_panel.started.connect(self._plan_views.main_view.finish_keys)
         self._plan_views.selection_changed.connect(self._action_panel.refresh)
         main_view = self._plan_views.main_view
@@ -138,6 +140,47 @@ class Window(QtWidgets.QMainWindow):
                 "Delete", "Remove the selected line", self._delete, is_line_selected
             ),
         ]
+
+    def _create_statuses(self):
+        """Create what the panel shows of the selected line"""
+
+        def get_offset():
+            line = self._get_selected_line()
+            if line is None:
+                return None
+            if isinstance(line, Frame):
+                offset = line.x
+            else:
+                offset = line.z if isinstance(line, Waterline) else line.y
+            return f"{offset:.7g}"
+
+        def get_point_count():
+            if self._selected is not None:
+                return len(self._point_frames[self._selected].yz)
+            line = self._get_selected_line()
+            return None if line is None else len(line.points)
+
+        def get_control_point_count():
+            line = self._get_selected_line()
+            if line is None:
+                return None
+            # The others go through their points
+            return len(get_control_points(line)) if isinstance(line, Frame) else 0
+
+        return [
+            Status("Offset", get_offset),
+            Status("Points", get_point_count),
+            Status("Control points", get_control_point_count),
+        ]
+
+    def _get_selected_line(self):
+        """Get the selected frame, waterline or vertical or None"""
+        if self._selected is not None:
+            return self._lines.frames[self._selected]
+        if self._selected_section is not None:
+            sections = self._lines.waterlines + self._lines.verticals
+            return sections[self._selected_section]
+        return None
 
     def _set_panel_side(self, side):
         self._panel_side = side

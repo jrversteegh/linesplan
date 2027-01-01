@@ -17,7 +17,7 @@ from pyqtgraph.Qt import QtCore, QtTest, QtWidgets
 
 from linesplan.lines import line_distance
 from linesplan_editor import preferences
-from linesplan_editor.action_panel import SIDES, Action
+from linesplan_editor.action_panel import SIDES, Action, StatusBox
 from linesplan_editor.control import get_control_points
 from linesplan_editor.window import Window
 
@@ -225,7 +225,10 @@ class TestActionPanel(WindowTestCase):
         buttons = [
             button
             for action in panel.actions()
-            if (button := panel.widgetForAction(action)).isVisible()
+            if isinstance(
+                button := panel.widgetForAction(action), QtWidgets.QToolButton
+            )
+            and button.isVisible()
         ]
         buttons.sort(key=lambda button: (button.y(), button.x()))
         return {button.text(): button for button in buttons}
@@ -319,6 +322,93 @@ class TestActionPanel(WindowTestCase):
         window.close()
 
 
+class TestStatus(WindowTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.window = Window()
+        self.window.resize(1400, 800)
+        self.window.show()
+        self.window.open_file(scriptdir / "../data/tally_ho.json")
+
+    def tearDown(self):
+        self.window._undo_stack.setClean()
+        self.window.close()
+
+    def get_boxes(self):
+        QtTest.QTest.qWait(20)
+        boxes = self.window._action_panel.findChildren(StatusBox)
+        return [box for box in boxes if box.isVisible()]
+
+    def get_status(self):
+        return {box.label.text(): box.box.text() for box in self.get_boxes()}
+
+    def test_values(self):
+        window = self.window
+        self.assertEqual({}, self.get_status())
+        window.select(3)
+        points = window._point_frames[3].yz
+        count = len(get_control_points(window._lines.frames[3]))
+        expected = {
+            "Offset": "0.9144",
+            "Points": str(len(points)),
+            "Control points": str(count),
+        }
+        self.assertEqual(expected, self.get_status())
+        for box in self.get_boxes():
+            self.assertTrue(box.box.isReadOnly())
+        window.add("Z", 1.5, 12)
+        window.add("Y", 0.25, 8)
+        window.add("X", 1.0, 20)
+        self.assertEqual({}, self.get_status())
+        for select, index, offset, count in (
+            (window.select_section, 0, "1.5", "12"),
+            (window.select_section, 1, "0.25", "8"),
+            (window.select, 4, "1", "20"),
+        ):
+            select(index)
+            status = self.get_status()
+            self.assertEqual([offset, count], list(status.values())[:2])
+        window.select_section(1)
+        self.assertEqual("0", self.get_status()["Control points"])
+        window._delete()
+        self.assertEqual({}, self.get_status())
+
+    def test_position(self):
+        """At the other end of the panel than the buttons"""
+        window, panel = self.window, self.window._action_panel
+        for side in SIDES:
+            with self.subTest(side=side):
+                window._side_actions[side].trigger()
+                window.select(None)
+                QtTest.QTest.qWait(50)
+                size = panel.size()
+                window.select(3)
+                boxes = self.get_boxes()
+                self.assertEqual(3, len(boxes))
+                self.assertEqual(size, panel.size())
+                buttons = [
+                    button
+                    for button in panel.findChildren(QtWidgets.QToolButton)
+                    if button.isVisible()
+                ]
+                self.assertEqual(3, len(buttons))
+                for box in boxes:
+                    self.assertTrue(panel.rect().contains(box.geometry()))
+                    self.assertGreaterEqual(
+                        box.label.width(), box.label.sizeHint().width()
+                    )
+                first, last = boxes[0].geometry(), boxes[-1].geometry()
+                if side in ("left", "right"):
+                    self.assertLess(panel.height() - last.bottom(), 10)
+                    self.assertLess(max(b.geometry().bottom() for b in buttons), 200)
+                    self.assertGreater(first.top(), 200)
+                else:
+                    self.assertLess(panel.width() - last.right(), 10)
+                    edge = max(b.geometry().right() for b in buttons)
+                    self.assertGreater(first.left(), edge)
+
+
 class TestActions(WindowTestCase):
 
     def setUp(self):
@@ -350,7 +440,8 @@ class TestActions(WindowTestCase):
         return get_control_points(frame), dots, self.is_enabled()
 
     def get_visible(self):
-        return [name for name, action in self.actions.items() if action.isVisible()]
+        items = self.actions.items()
+        return [name for name, action in items if name and action.isVisible()]
 
     def is_enabled(self):
         enabled = {self.actions[name].isEnabled() for name in ("Spline", "Adjust")}
