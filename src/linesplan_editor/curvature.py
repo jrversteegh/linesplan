@@ -1,27 +1,31 @@
-"""Curvature of the splines of a frame"""
+"""Curvature of the splines of a line"""
 
 import numpy as np
 from scipy import interpolate
+
+from linesplan import Waterline
 
 # Number of line segments per knot span
 SEGMENTS = 32
 
 
-def get_curvature(frame):
-    """Get curvature along a frame and the positions of the control points along it
+def get_curvature(line):
+    """Get curvature along a line and the positions of the control points along it
 
     A control point is where it has the most influence on the spline. Curvature is
-    positive where the frame is round and negative where it's hollow.
+    positive where the hull is round and negative where it's hollow.
 
-    :param frame: Frame with splines
-    :return: Tuple of a list with for each spline an array of distances along the frame
+    :param line: Frame, waterline or vertical with splines
+    :return: Tuple of a list with for each spline an array of distances along the line
         and one with the curvature there, and an array with the distances of the control
         points as returned by `get_control_points`
     """
     curves, positions, start = [], [], 0.0
-    for spline in frame.splines:
+    # Waterlines go around the hull in the opposite direction
+    sign = -1 if isinstance(line, Waterline) else 1
+    for spline in line.splines:
         distances, curvature, points = _get_spline_curvature(spline)
-        curves.append((start + distances, curvature))
+        curves.append((start + distances, sign * curvature))
         positions.append(start + points[1 if positions else 0 :])
         start += distances[-1]
     return curves, np.concatenate(positions)

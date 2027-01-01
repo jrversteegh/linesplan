@@ -44,7 +44,7 @@ def distribute_by_curvature(splines, count):
         weights = lengths if turns.sum() < MINIMUM_TURN else turns
         totals = np.concatenate(([0.0], np.cumsum(weights)))
         at = np.interp(np.linspace(0.0, totals[-1], size)[1:-1], totals, ts)
-        line = [spline.points[0][:], *_evaluate(spline, at).tolist()]
+        line = [spline.points[0][:], *evaluate(spline, at).tolist()]
         line.append(spline.points[-1][:])
         if points:
             chines.append(len(points) - 1)
@@ -52,7 +52,8 @@ def distribute_by_curvature(splines, count):
     return points, chines
 
 
-def _evaluate(spline, ts):
+def evaluate(spline, ts):
+    """Get the points on a spline at the parameters"""
     points = np.asarray(spline.points)
     return interpolate.BSpline(spline.knots, points, spline.degree)(ts)
 
@@ -64,7 +65,7 @@ def _sample(spline):
         lengths and the change of direction over each of them
     """
     ts = get_parameters(spline)
-    steps = np.diff(_evaluate(spline, ts), axis=0)
+    steps = np.diff(evaluate(spline, ts), axis=0)
     lengths = np.hypot(*steps.T)
     turns = np.zeros(len(steps))
     # There is no direction where control points coincide

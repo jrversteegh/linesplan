@@ -1,66 +1,72 @@
-"""Editing of the control points and the points of a frame
+"""Editing of the control points and the points of a frame, waterline or vertical
 
 Splines share their outer points with their neighbours at the chines. Here, the
-control points of a frame are a single list in which a shared point occurs once.
+control points of a line are a single list in which a shared point occurs once.
 
-The points and chines of a frame with splines are derived from these. The points to which
-the splines are fitted are in a separate frame without splines: the point frame.
+The points and chines of a line with splines are derived from these. The points to which
+the splines are fitted are in a separate curve without splines: the point line.
 """
 
-import copy
+import numpy as np
 
-from linesplan import Frame
+from linesplan import BSpline, Frame, Vertical
+from linesplan.lines import Curve
 
-from .distribution import distribute_by_curvature
+from .curvature import get_parameters
+from .distribution import distribute_by_curvature, evaluate
 
 
-def get_control_points(frame):
-    """Get list of control points of all splines in the frame"""
+def get_control_points(line):
+    """Get list of control points of all splines in the line"""
     result = []
-    for spline in frame.splines:
+    for spline in line.splines:
         result += [list(p) for p in spline.points[1 if result else 0 :]]
     return result
 
 
-def set_control_points(frame, points):
-    """Set control points of all splines in the frame
+def set_control_points(line, points):
+    """Set control points of all splines in the line
 
     :param points: List of points as returned by `get_control_points`
     """
     start = 0
-    for spline in frame.splines:
+    for spline in line.splines:
         end = start + len(spline.points)
         spline.points = [list(p) for p in points[start:end]]
         start = end - 1
-    frame.update_from_splines()
+    line.update_from_splines()
 
 
-def move_control_point(frame, index, point):
+def move_control_point(line, index, point):
     """Move a control point
 
-    Points can't move across the center line and the ends of a frame that is closed
+    Points can't move across the center line and the ends of a frame or waterline that are
     at the center line, stay there.
 
     :param index: Index in the list of control points
-    :param point: New position
+    :param point: New position in the plane of the line
     """
-    points = get_control_points(frame)
-    is_end = index in (0, len(points) - 1)
-    y = 0.0 if is_end and points[index][0] == 0.0 else max(0.0, float(point[0]))
-    points[index] = [y, float(point[1])]
-    set_control_points(frame, points)
+    points = get_control_points(line)
+    point = [float(v) for v in point]
+    if not isinstance(line, Vertical):
+        column = 0 if isinstance(line, Frame) else 1
+        is_end = index in (0, len(points) - 1)
+        is_fixed = is_end and points[index][column] == 0.0
+        point[column] = 0.0 if is_fixed else max(0.0, point[column])
+    points[index] = point
+    set_control_points(line, points)
 
 
-def get_point_frame(frame):
-    """Create point frame from the points of a frame. Skips sections without length"""
-    frame.update_from_splines()
-    result = Frame(x=frame.x)
-    for section in frame.sections():
+def get_point_line(line):
+    """Create point line from the points of a line. Skips sections without length"""
+    line.update_from_splines()
+    result = Curve()
+    for section in line.sections():
         if not _has_length(section):
             continue
-        if result.yz:
-            result.chines.append(len(result.yz) - 1)
-        result.yz += [list(p) for p in section[1 if result.yz else 0 :]]
+        if result.points:
+            result.chines.append(len(result.points) - 1)
+        result.points += [list(p) for p in section[1 if result.points else 0 :]]
     return result
 
 
@@ -68,39 +74,62 @@ def _has_length(points):
     return any(p != points[0] for p in points)
 
 
-def _get_splines(frame):
-    """Get the splines that correspond to the sections of the point frame"""
-    return [s for s in frame.splines if _has_length(s.points)]
+def _get_splines(line):
+    """Get the splines that correspond to the sections of the point line"""
+    return [s for s in line.splines if _has_length(s.points)]
 
 
-def fit_splines(frame, point_frame):
-    """Replace splines of a frame by a fit to the points of its point frame
+def fit_splines(line, point_line):
+    """Replace splines of a line by a fit to the points of its point line
 
-    The numbers of control points remain the same."""
-    fitted = copy.deepcopy(point_frame)
-    fitted.fit_splines([len(s.points) for s in _get_splines(frame)])
-    frame.splines = fitted.splines
-    frame.update_from_splines()
+    The numbers of control points and the knots remain the same."""
+    line.splines = [
+        BSpline.fit(section, len(spline.points), spline.knots)
+        for section, spline in zip(
+            point_line.sections(), _get_splines(line), strict=True
+        )
+    ]
+    line.update_from_splines()
 
 
-def adjust_points(frame, point_frame):
-    """Move the points of a point frame to the nearest points on the splines
+def adjust_points(line, point_line):
+    """Move the points of a point line to the nearest points on the splines
 
     The ends and the chines move to the ends of the splines."""
-    yz = []
-    for section, spline in zip(
-        point_frame.sections(), _get_splines(frame), strict=True
-    ):
+    points = []
+    for section, spline in zip(point_line.sections(), _get_splines(line), strict=True):
         start, end = spline.points[0], spline.points[-1]
-        line = [list(start), *spline.get_nearest(section[1:-1]), list(end)]
-        yz += line[1 if yz else 0 :]
-    point_frame.yz = yz
+        adjusted = [list(start), *spline.get_nearest(section[1:-1]), list(end)]
+        points += adjusted[1 if points else 0 :]
+    point_line.points = points
 
 
-def redistribute_points(frame, point_frame):
-    """Move the points of a point frame to where the splines have the most curvature
+def redistribute_points(line, point_line):
+    """Move the points of a point line to where the splines have the most curvature
 
     The number of points remains the same."""
-    point_frame.yz, point_frame.chines = distribute_by_curvature(
-        _get_splines(frame), len(point_frame.yz)
+    point_line.points, point_line.chines = distribute_by_curvature(
+        _get_splines(line), len(point_line)
     )
+
+
+def move_points(line, point_line, previous):
+    """Move the points of a point line as much as the splines moved near these
+
+    :param previous: The splines before these changed. Only the control points can differ
+    """
+    points = []
+    previous = [s for s in previous if _has_length(s.points)]
+    for section, old, new in zip(
+        point_line.sections(), previous, _get_splines(line), strict=True
+    ):
+        moved = np.array(section)
+        if old.points != new.points:
+            ts = get_parameters(old)
+            before, after = evaluate(old, ts), evaluate(new, ts)
+            distances = np.linalg.norm(moved[:, np.newaxis] - before, axis=2)
+            nearest = distances.argmin(axis=1)
+            nearest[[0, -1]] = 0, -1
+            moved += (after - before)[nearest]
+        points += moved.tolist()[1 if points else 0 :]
+    point_line.points = points

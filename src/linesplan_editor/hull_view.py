@@ -5,6 +5,9 @@ import pyqtgraph as pg
 import pyqtgraph.opengl as gl
 from OpenGL import GL
 
+from linesplan import Frame
+from linesplan.network import get_network_lines, to_3d
+
 HULL_COLOR = np.array([0.45, 0.62, 0.72])
 FRAME_COLOR = (0.0, 0.0, 0.0, 0.35)
 SELECTED_COLOR = (0.82, 0.29, 0.36, 1.0)
@@ -28,48 +31,38 @@ class HullView(gl.GLViewWidget):
         self.setBackgroundColor("w")
         self._mesh = None
         self._lines = []
-        self._sections = []
+        self._items = []
         self._selected = None
-        self._selected_section = None
         self._limits = None  # Lowest and highest point that the camera shows
 
-    def set_frames(self, frames, patches, sections=(), is_new=True):
-        """Show other frames
+    def set_lines(self, lines, patches, is_new=True):
+        """Show other frames, waterlines and verticals
 
+        :param lines: Lines plan
         :param patches: Parts of the surface
-        :param sections: List with 3D points of each waterline and vertical
         :param is_new: Whether it's another lines plan. Moves the camera to show all of
             it. Otherwise, it only moves when the lines plan became larger
         """
         self.clear()
         self._selected = None
-        self._selected_section = None
-        self._lines = [
-            gl.GLLinePlotItem(antialias=True, glOptions="translucent") for _ in frames
-        ]
+        self._lines = get_network_lines(lines)
         self._mesh = None
         if patches:
             self._mesh = gl.GLMeshItem(
                 smooth=False, computeNormals=False, glOptions=SURFACE_OPTIONS
             )
             self.addItem(self._mesh)
-        for i, (line, frame) in enumerate(zip(self._lines, frames)):
-            self.addItem(line)
-            self.update_frame(i, frame)
-        lines = _get_both_sides(sections)
-        self._sections = [
-            gl.GLLinePlotItem(
-                pos=line, color=FRAME_COLOR, antialias=True, glOptions="translucent"
-            )
-            for line in lines
+        self._items = [
+            gl.GLLinePlotItem(mode="lines", antialias=True, glOptions="translucent")
+            for _ in self._lines
         ]
-        for item in self._sections:
+        for item in self._items:
             self.addItem(item)
+        self.update_lines(range(len(self._lines)))
         self.update_surface(patches)
-        lines += [_get_frame_line(frame) for frame in frames]
-        if not lines:
+        if not self._lines:
             return
-        points = np.concatenate(lines)
+        points = np.concatenate([_get_segments(line) for line in self._lines])
         low, high = points.min(axis=0), points.max(axis=0)
         margin = 0.01 * np.linalg.norm(high - low)
         if not is_new and self._limits is not None:
@@ -87,35 +80,20 @@ class HullView(gl.GLViewWidget):
             azimuth=35,
         )
 
-    def select(self, index, frame):
-        """Highlight a frame or, with None, no frame"""
+    def select(self, index):
+        """Highlight a line or, with None, no line"""
         previous, self._selected = self._selected, index
-        if previous is not None:
-            self._lines[previous].setData(color=FRAME_COLOR, width=1)
-        if index is not None:
-            self.update_frame(index, frame)
+        self.update_lines([i for i in (previous, index) if i is not None])
 
-    def select_section(self, index):
-        """Highlight a waterline or vertical or, with None, neither"""
-        previous, self._selected_section = self._selected_section, index
-        for i, color, width in ((previous, FRAME_COLOR, 1), (index, SELECTED_COLOR, 3)):
-            if i is not None:
-                for item in self._sections[2 * i : 2 * i + 2]:  # Both sides
-                    item.setData(color=color, width=width)
-
-    def update_frame(self, index, frame):
-        """Update the line of a frame after a change"""
-        selected = index == self._selected
-        self._lines[index].setData(
-            pos=_get_frame_line(frame),
-            color=SELECTED_COLOR if selected else FRAME_COLOR,
-            width=3 if selected else 1,
-        )
-
-    def update_sections(self, sections):
-        """Update the waterlines and verticals after a change"""
-        for item, line in zip(self._sections, _get_both_sides(sections)):
-            item.setData(pos=line)
+    def update_lines(self, indices):
+        """Update the lines with these indices after a change"""
+        for index in indices:
+            is_selected = index == self._selected
+            self._items[index].setData(
+                pos=_get_segments(self._lines[index]),
+                color=SELECTED_COLOR if is_selected else FRAME_COLOR,
+                width=3 if is_selected else 1,
+            )
 
     def update_surface(self, patches):
         """Update the surface after a change of a frame
@@ -137,15 +115,13 @@ class HullView(gl.GLViewWidget):
         )
 
 
-def _get_both_sides(lines):
-    return [line * [1, side, 1] for line in lines for side in (1, -1)]
-
-
-def _get_frame_line(frame):
-    """Get 3D line of both sides of the frame"""
-    yz = np.asarray(frame.yz, dtype=float)
-    yz = np.concatenate((yz[::-1] * [-1.0, 1.0], yz))
-    return np.column_stack((np.full(len(yz), frame.x), yz))
+def _get_segments(line):
+    """Get the ends of all segments of a line on both sides of the hull"""
+    points = to_3d(line)
+    sides = [points, points * [1, -1, 1]]
+    if isinstance(line, Frame):
+        sides = [np.concatenate((sides[1][::-1], points))]
+    return np.concatenate([np.repeat(side, 2, axis=0)[1:-1] for side in sides])
 
 
 def _get_colors(points, triangles):

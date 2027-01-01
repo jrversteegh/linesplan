@@ -47,11 +47,16 @@ class TestPlanViews(unittest.TestCase):
 
     def select(self, index):
         self.frame = self.lines.frames[index]
+        self.line_points = []
         self.views.select(index, get_control_points(self.frame))
 
     def on_dragged(self, index, y, z):
         move_control_point(self.frame, index, (y, z))
-        self.views.update_selected(get_control_points(self.frame))
+        self.views.update_lines(
+            [self.lines.frames.index(self.frame)],
+            get_control_points(self.frame),
+            self.line_points,
+        )
 
     def get_selected(self):
         return self.view._control_points.selected
@@ -160,7 +165,7 @@ class TestPlanViews(unittest.TestCase):
 
     def test_deselect_frame(self):
         clicked = []
-        self.view.frame_clicked.connect(clicked.append)
+        self.view.line_clicked.connect(clicked.append)
         x, y = self.frame.yz[4]
         self.click(x, y)
         self.assertEqual([3], clicked)
@@ -234,14 +239,15 @@ class TestPlanViews(unittest.TestCase):
                     QtTest.QTest.keyClick(self.view, key)
                 self.assertEqual(expected, steps)
 
-    def test_frame_points(self):
+    def test_line_points(self):
         def get_dots():
-            data = self.view._frame_points_item.data
+            data = self.view._line_points_item.data
             return list(zip(data["x"].tolist(), data["y"].tolist()))
 
         self.assertEqual([], get_dots())
-        frame_points = [[0, 0], [1.5, 0.5], [1.9, 3]]
-        self.views.select(0, get_control_points(self.lines.frames[0]), frame_points)
+        self.select(0)
+        self.line_points = [[0, 0], [1.5, 0.5], [1.9, 3]]
+        self.views.select(0, get_control_points(self.frame), self.line_points)
         self.assertEqual([(0, 0), (-1.5, 0.5), (-1.9, 3)], get_dots())
         # A change of the frame doesn't change them
         self.on_dragged(2, 2, 1.2)
@@ -249,10 +255,10 @@ class TestPlanViews(unittest.TestCase):
         self.views.tiles[1].click()
         self.assertEqual([(0, 0), (0, 0.5), (0, 3)], get_dots())
         for tile in self.views.tiles:
-            self.assertEqual(0, len(tile.view._frame_points_item.data))
+            self.assertEqual(0, len(tile.view._line_points_item.data))
         # They don't block a click on the frame
         clicked = []
-        self.view.frame_clicked.connect(clicked.append)
+        self.view.line_clicked.connect(clicked.append)
         x, y = self.lines.frames[0].yz[4]
         self.views.tiles[0].click()
         self.views.select(0, [], [[x, y]])
@@ -261,11 +267,51 @@ class TestPlanViews(unittest.TestCase):
         self.select(1)
         self.assertEqual([], get_dots())
 
+    def test_edit_curves(self):
+        """Waterlines and verticals have control points, too"""
+        waterline = Waterline([[0, 1], [3, 2]], 1.5)
+        vertical = Vertical([[0, 1], [3, 2]], 0.5)
+        for curve in (waterline, vertical):
+            curve.splines = [BSpline([[0, 1], [1, 1.2], [2, 1.5], [3, 2]])]
+            curve.update_from_splines()
+        self.lines.add_waterline(waterline)
+        self.lines.add_vertical(vertical)
+        self.views.set_lines(self.lines)
+        self.view.point_dragged.disconnect()
+        dragged = []
+        self.view.point_dragged.connect(lambda *args: dragged.append(args))
+        buttons = self.views._step_buttons
+        for index, tile, other in ((4, 2, 1), (5, 1, 2)):
+            with self.subTest(index=index):
+                self.views.tiles[tile].click()
+                QtTest.QTest.qWait(50)
+                points = get_control_points(self.view._lines[index])
+                self.views.select(index, points, [[1, 1]])
+                self.assertFalse(
+                    buttons.previous.isEnabled() or buttons.next.isEnabled()
+                )
+                self.assertFalse(self.views.curvature_view.isHidden())
+                self.click(1, 1.2)
+                self.assertEqual(1, self.get_selected())
+                self.drag((1, 1.2), (1.3, 1.7))
+                i, x, other_value = dragged[-1]
+                self.assertEqual(1, i)
+                self.assertAlmostEqual(1.3, x, delta=0.03)
+                self.assertAlmostEqual(1.7, other_value, delta=0.03)
+                # Stays in its plane in the other view
+                self.views.tiles[other].click()
+                self.view._on_dragged(1, 1.1, 9.0)
+                self.assertEqual((1, 1.1, 1.2), dragged[-1])
+                self.views.tiles[0].click()
+                self.view._on_dragged(1, 7.0, 7.0)
+                expected = (1, 1.0, 7.0)
+                self.assertEqual(expected, dragged[-1])
+
     def test_sections(self):
         self.lines.add_waterline(Waterline([[0, 1], [3, 2]], 1.5))
         self.lines.add_vertical(Vertical([[0, 1], [3, 2]], 0.5))
         self.views.set_lines(self.lines)
-        waterline, vertical = self.view._section_curves
+        waterline, vertical = self.view._curves[-2:]
         for tile, expected in zip(
             self.views.tiles,
             (

@@ -15,7 +15,9 @@ for name in ("PySide6", "pyqtgraph", "OpenGL", "appdirs"):
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtTest, QtWidgets
 
-from linesplan.lines import line_distance
+from linesplan import Frame
+from linesplan.lines import Curve, line_distance
+from linesplan.network import Network
 from linesplan_editor import preferences
 from linesplan_editor.action_panel import SIDES, Action, StatusBox
 from linesplan_editor.control import get_control_points
@@ -27,19 +29,13 @@ scriptdir = Path(__file__).parent
 class HullView(QtWidgets.QWidget):
     """Replaces the 3D view, which needs OpenGL"""
 
-    def set_frames(self, *_):
+    def set_lines(self, *_):
         pass
 
     def select(self, *_):
         pass
 
-    def select_section(self, *_):
-        pass
-
-    def update_sections(self, *_):
-        pass
-
-    def update_frame(self, *_):
+    def update_lines(self, *_):
         pass
 
     def update_surface(self, *_):
@@ -350,7 +346,7 @@ class TestStatus(WindowTestCase):
         window = self.window
         self.assertEqual({}, self.get_status())
         window.select(3)
-        points = window._point_frames[3].yz
+        points = window._point_lines[window._lines.frames[3]].points
         count = len(get_control_points(window._lines.frames[3]))
         expected = {
             "Offset": "0.9144",
@@ -364,16 +360,15 @@ class TestStatus(WindowTestCase):
         window.add("Y", 0.25, 8)
         window.add("X", 1.0, 20)
         self.assertEqual({}, self.get_status())
-        for select, index, offset, count in (
-            (window.select_section, 0, "1.5", "12"),
-            (window.select_section, 1, "0.25", "8"),
-            (window.select, 4, "1", "20"),
+        for index, offset, count in (
+            (46, "1.5", "12"),
+            (47, "0.25", "8"),
+            (4, "1", "20"),
         ):
-            select(index)
-            status = self.get_status()
-            self.assertEqual([offset, count], list(status.values())[:2])
-        window.select_section(1)
-        self.assertEqual("0", self.get_status()["Control points"])
+            window.select(index)
+            line = window._get_selected_line()
+            expected = [offset, count, str(len(get_control_points(line)))]
+            self.assertEqual(expected, list(self.get_status().values()))
         window._delete()
         self.assertEqual({}, self.get_status())
 
@@ -430,16 +425,21 @@ class TestActions(WindowTestCase):
     def move(self, index=5):
         window = self.window
         window._on_drag_started()
-        y, z = get_control_points(window._lines.frames[window._selected])[index]
-        window._on_point_dragged(index, y + 0.1, z)
+        line = window._get_selected_line()
+        y, z = get_control_points(line)[index]
+        if isinstance(line, Frame):
+            window._on_point_dragged(index, y + 0.1, z)
+        else:
+            window._on_point_dragged(index, y, z + 0.1)
         window._on_drag_finished()
 
     def get_state(self):
         frame = self.window._lines.frames[20]
-        dots = self.window._plan_views.main_view._frame_points_item.data
+        dots = self.window._plan_views.main_view._line_points_item.data
         dots = list(zip(dots["x"].tolist(), dots["y"].tolist()))
         # Frame 20 is on the left
-        self.assertEqual(dots, [(-y, z) for y, z in self.window._point_frames[20].yz])
+        points = self.window._point_lines[frame].points
+        self.assertEqual(dots, [(-y, z) for y, z in points])
         return get_control_points(frame), dots, self.is_enabled()
 
     def get_visible(self):
@@ -502,11 +502,9 @@ class TestActions(WindowTestCase):
         redist, spline, adjust = (
             self.actions[n] for n in ("Redist", "Spline", "Adjust")
         )
-        frame, point_frame = (
-            frames[20]
-            for frames in (self.window._lines.frames, self.window._point_frames)
-        )
-        line, chines = frame.yz, point_frame.chines
+        frame = self.window._lines.frames[20]
+        point_line = self.window._point_lines[frame]
+        line, chines = frame.yz, point_line.chines
         states = [self.get_state()]
         self.assertTrue(redist.isEnabled())
         redist.trigger()
@@ -514,7 +512,7 @@ class TestActions(WindowTestCase):
         self.assertEqual(line, frame.yz)
         self.assertNotEqual(states[0][1], states[1][1])
         self.assertEqual(len(states[0][1]), len(states[1][1]))
-        self.assertNotEqual(chines, point_frame.chines)
+        self.assertNotEqual(chines, point_line.chines)
         # The points changed since the splines were fitted, but are on these
         self.assertTrue(self.is_enabled())
         self.assertTrue(redist.isEnabled())
@@ -536,7 +534,7 @@ class TestActions(WindowTestCase):
         self.assertTrue(redist.isEnabled())
         self.check_undo(states)
         self.window._undo_stack.setIndex(0)
-        self.assertEqual(chines, point_frame.chines)
+        self.assertEqual(chines, point_line.chines)
 
     def test_redist_during_keys(self):
         """Not when a control point moved just now"""
@@ -544,40 +542,47 @@ class TestActions(WindowTestCase):
         main_view = window._plan_views.main_view
         window._plan_views.select_point(5)
         QtTest.QTest.keyPress(main_view, QtCore.Qt.Key.Key_Right)
-        points = window._point_frames[20].yz
+        points = window._point_lines[window._lines.frames[20]].points
         self.actions["Redist"].trigger()
         self.assertEqual(1, window._undo_stack.count())
-        self.assertEqual(points, window._point_frames[20].yz)
+        self.assertEqual(points, window._point_lines[window._lines.frames[20]].points)
         self.assertFalse(self.actions["Redist"].isEnabled())
 
-    def test_redist_sections(self):
+    def test_curves(self):
+        """The same actions for a waterline and a vertical"""
         window, stack = self.window, self.window._undo_stack
-        for axis, offset in (("Z", 1.0), ("Y", 0.5)):
-            window.add(axis, offset, 40)
+        window.add("Z", 1.0, 40)
+        window.add("Y", 0.5, 40)
         lines = window._lines
-        for index, line in enumerate((lines.waterlines[0], lines.verticals[0])):
+        for index, line in ((45, lines.waterlines[0]), (46, lines.verticals[0])):
             with self.subTest(index=index):
-                window.select_section(index)
-                self.assertTrue(self.actions["Redist"].isEnabled())
-                self.assertEqual(["Redist", "Delete"], self.get_visible())
-                points, shape = line.points, line.to_line()
+                window.select(index)
+                expected = ["Spline", "Adjust", "Redist", "Delete"]
+                self.assertEqual(expected, self.get_visible())
+                self.assertFalse(self.is_enabled())
+                point_line = window._point_lines[line]
+                points, shape = point_line.points, line.points
                 self.actions["Redist"].trigger()
-                changed = line.points
-                self.assertEqual(40, len(changed))
-                self.assertEqual([points[0], points[-1]], [changed[0], changed[-1]])
-                self.assertNotEqual(points, changed)
-                self.assertLess(line_distance(shape, line.to_line()), 0.01)
-                self.assertEqual(index, window._selected_section)
+                self.assertEqual(40, len(point_line.points))
+                self.assertNotEqual(points, point_line.points)
+                self.assertEqual(shape, line.points)
+                self.assertTrue(self.is_enabled())
                 window.select(None)
                 stack.undo()
-                self.assertEqual(index, window._selected_section)
-                self.assertEqual(points, line.points)
-                stack.redo()
-                self.assertEqual(changed, line.points)
-        # A point that refers to a frame can't move
-        line.points[3] = lines.frames[5]
-        window.select_section(1)
-        self.assertFalse(self.actions["Redist"].isEnabled())
+                self.assertEqual(index, window._selected)
+                self.assertEqual(points, point_line.points)
+                self.move()
+                self.assertFalse(self.actions["Redist"].isEnabled())
+                moved = line.points
+                change = line_distance(shape, moved)
+                self.assertGreater(change, 0.03)
+                self.actions["Adjust"].trigger()
+                self.assertEqual(moved, line.points)
+                self.assertTrue(self.actions["Redist"].isEnabled())
+                stack.undo()
+                self.actions["Spline"].trigger()
+                self.assertLess(line_distance(shape, line.points), 0.5 * change)
+                self.assertLess(Network(lines).get_gap(), 1e-3)
 
     def check_undo(self, states):
         stack = self.window._undo_stack
@@ -608,7 +613,8 @@ class TestAdd(WindowTestCase):
     def get_counts(self):
         lines = self.window._lines
         lists = (lines.frames, lines.waterlines, lines.verticals)
-        self.assertEqual(len(lines.frames), len(self.window._point_frames))
+        for line in lines.frames + lines.waterlines + lines.verticals:
+            self.assertIn(line, self.window._point_lines)
         return [len(items) for items in lists]
 
     def get_add_action(self):
@@ -631,7 +637,7 @@ class TestAdd(WindowTestCase):
         self.assertTrue(window.isWindowModified())
         window.select(1)
         self.assertFalse(self.get_add_action().isVisible())
-        self.assertEqual(5, len(window._plan_views.main_view._frame_points))
+        self.assertEqual(5, len(window._plan_views.main_view._line_points))
         window.select(None)
         self.assertTrue(self.get_add_action().isVisible())
         # Saves to a new file
@@ -670,7 +676,7 @@ class TestAdd(WindowTestCase):
         self.assertIs(frame, window._lines.frames[20])
         self.assertEqual(line, frame.yz)
 
-    def test_select_section(self):
+    def test_select_curves(self):
         window = self.window
         window.resize(790, 790)
         window.open_file(scriptdir / "../data/grendel_sailer.json")
@@ -689,34 +695,32 @@ class TestAdd(WindowTestCase):
 
         lines = window._lines
         for axis, curve, index, steps in (
-            ("Z", lines.waterlines[0], 0, (False, True)),
-            ("Z", lines.waterlines[1], 1, (True, False)),
-            ("Y", lines.verticals[0], 2, (False, True)),
+            ("Z", lines.waterlines[0], 21, (False, True)),
+            ("Z", lines.waterlines[1], 22, (True, False)),
+            ("Y", lines.verticals[0], 23, (False, True)),
         ):
             with self.subTest(index=index):
                 plan_views.tiles["XYZ".index(axis)].click()
-                # Between two frames
-                x = (lines.frames[8].x + lines.frames[9].x) / 2
+                # Between two frames and away from the control points
+                xs = [
+                    (f1.x + f2.x) / 2 for f1, f2 in zip(lines.frames, lines.frames[1:])
+                ]
+                points = np.array(get_control_points(curve))
+                x = max(xs[4:-4], key=lambda x: np.abs(points[:, 0] - x).min())
                 y = np.interp(x, *np.transpose(curve.to_line()))
                 click(x, y)
-                self.assertEqual(index, window._selected_section)
-                self.assertEqual(index, view._selected_section)
-                self.assertIsNone(window._selected)
+                self.assertEqual(index, window._selected)
+                self.assertEqual(index, view._selected)
                 enabled = (buttons.previous.isEnabled(), buttons.next.isEnabled())
                 self.assertEqual(steps, enabled)
                 self.assertTrue(buttons.next.isVisible())
                 click(x, y)
-                self.assertIsNone(window._selected_section)
+                self.assertIsNone(window._selected)
                 self.assertFalse(buttons.next.isVisible())
-        window.select_section(2)
+        window.select(23)
         buttons.next.click()
-        self.assertEqual(3, window._selected_section)
-        window.select(5)
-        self.assertIsNone(window._selected_section)
-        self.assertIsNone(view._selected_section)
-        window.select_section(0)
-        self.assertIsNone(window._selected)
-        self.assertEqual(0, len(view._frame_points))
+        self.assertEqual(24, window._selected)
+        self.assertFalse(buttons.next.isEnabled())
 
     def test_delete(self):
         window = self.window
@@ -727,12 +731,12 @@ class TestAdd(WindowTestCase):
         frame, points = lines.frames[20], lines.center_line.points[:]
         actions = {a.text(): a for a in window._action_panel.actions()}
         self.assertFalse(actions["Delete"].isVisible())
-        for select, index, expected in (
-            (window.select, 20, [44, 1, 1]),
-            (window.select_section, 1, [44, 1, 0]),
-            (window.select_section, 0, [44, 0, 0]),
+        for index, expected in (
+            (20, [44, 1, 1]),
+            (45, [44, 1, 0]),
+            (44, [44, 0, 0]),
         ):
-            select(index)
+            window.select(index)
             self.assertTrue(actions["Delete"].isVisible())
             self.assertFalse(actions["Add"].isVisible())
             actions["Delete"].trigger()
@@ -754,12 +758,103 @@ class TestAdd(WindowTestCase):
         window.add("Z", 1, 5)
         window.select(0)
         window._delete()
-        window.select_section(0)
+        window.select(0)
         window._delete()
         self.assertEqual([0, 0, 0], self.get_counts())
         self.assertFalse(window._save_action.isEnabled())
         window._undo_stack.undo()
         self.assertEqual([0, 1, 0], self.get_counts())
+
+    def drag(self, index, change, steps=3):
+        """Drag the control point in the middle of the selected line"""
+        window = self.window
+        window.select(index)
+        points = get_control_points(window._get_selected_line())
+        point = np.array(points[len(points) // 2])
+        window._on_drag_started()
+        for i in range(1, steps + 1):
+            position = (point + np.array(change) * i / steps).tolist()
+            window._on_point_dragged(len(points) // 2, *position)
+        window._on_drag_finished()
+
+    def get_shapes(self):
+        window = self.window
+        lines = window._lines
+        return [
+            (line.to_line() if isinstance(line, Curve) else line.yz)
+            for line in lines.frames + lines.waterlines + lines.verticals
+        ]
+
+    def test_edit_curves(self):
+        """The other lines follow a change of a line"""
+        window, stack = self.window, self.window._undo_stack
+        window.open_file(scriptdir / "../data/grendel_sailer.json")
+        for axis, offset in (("Z", 0.4), ("Z", 0.8), ("Y", 0.4)):
+            window.add(axis, offset, 20)
+        self.assertLess(Network(window._lines).get_gap(), 5e-4)
+        for index, change in ((21, (0, 0.1)), (23, (0, -0.1)), (10, (0.1, 0))):
+            with self.subTest(index=index):
+                count, before = stack.count(), self.get_shapes()
+                unsynchronized = set(window._unsynchronized)
+                points = {k: v.points for k, v in window._point_lines.items()}
+                self.drag(index, change)
+                after = self.get_shapes()
+                self.assertEqual(count + 1, stack.count())
+                self.assertLess(Network(window._lines).get_gap(), 1e-3)
+                line = window._get_selected_line()
+                kinds = window._lines.frames, window._lines.waterlines
+                moved = [line_distance(b, a) for b, a in zip(before, after)]
+                self.assertGreater(moved[index], 0.03)
+                self.assertGreater(max(moved[:index] + moved[index + 1 :]), 0.02)
+                # The points move with the lines, except for the one that was edited
+                self.assertEqual(points[line], window._point_lines[line].points)
+                largest = int(
+                    np.argmax([m * (i != index) for i, m in enumerate(moved)])
+                )
+                other = [*kinds[0], *kinds[1], *window._lines.verticals][largest]
+                self.assertNotEqual(points[other], window._point_lines[other].points)
+                self.assertEqual(unsynchronized | {line}, window._unsynchronized)
+                stack.undo()
+                self.assertEqual(before, self.get_shapes())
+                self.assertEqual(index, window._selected)
+                for key, value in points.items():
+                    self.assertEqual(value, window._point_lines[key].points)
+                stack.redo()
+                self.assertEqual(after, self.get_shapes())
+                # The path doesn't matter
+                stack.undo()
+                self.drag(index, change, steps=1)
+                for shape, other_shape in zip(after, self.get_shapes()):
+                    np.testing.assert_allclose(shape, other_shape, atol=1e-9)
+        # Back to where it started
+        window._on_drag_started()
+        before = self.get_shapes()
+        points = get_control_points(window._get_selected_line())
+        window._on_point_dragged(4, points[4][0] + 0.1, points[4][1])
+        window._on_point_dragged(4, *points[4])
+        window._on_drag_finished()
+        self.assertEqual(before, self.get_shapes())
+        filename = self.path.parent.parent / "curves.json"
+        window._save(filename)
+        window.open_file(filename)
+        self.assertEqual(before, self.get_shapes())
+
+    def test_new_frame_follows_waterline(self):
+        """A new frame gets the shape that waterlines have between the other frames"""
+        window = self.window
+        for x in (0, 10):
+            window.add("X", x, 10)
+        for z in (0.3, 0.6):
+            window.add("Z", z, 10)
+        self.drag(3, (0, 0.5))
+        waterline = window._lines.waterlines[1]
+        y = float(np.interp(5, *np.transpose(waterline.points)))
+        self.assertGreater(y, 0.7)
+        window.add("X", 5, 10)
+        frame = window._lines.frames[1]
+        self.assertAlmostEqual(
+            y, float(np.interp(0.6, *np.transpose(frame.yz)[::-1])), delta=0.01
+        )
 
     def test_impossible(self):
         window = self.window

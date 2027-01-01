@@ -1,20 +1,12 @@
 """Main window of the editor"""
 
-import copy
 from functools import partial
 from pathlib import Path
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from linesplan import (
-    Frame,
-    FrameTop,
-    Lines,
-    Skin,
-    Waterline,
-    load_lines_plan,
-    save_lines_plan,
-)
+from linesplan import BSpline, Frame, Lines, Skin, load_lines_plan, save_lines_plan
+from linesplan.network import PLANES, Network, get_network_lines
 
 from .action_panel import SIDES, Action, ActionPanel, Status
 from .add_dialog import AddDialog
@@ -22,14 +14,20 @@ from .control import (
     adjust_points,
     fit_splines,
     get_control_points,
-    get_point_frame,
+    get_point_line,
     move_control_point,
+    move_points,
     redistribute_points,
 )
-from .creation import create_frame, create_vertical, create_waterline, get_minimum_count
-from .distribution import distribute_by_curvature
+from .creation import (
+    create_frame,
+    create_vertical,
+    create_waterline,
+    get_minimum_count,
+    get_skin,
+)
 from .hull_view import HullView
-from .plan_view import PlanViews, get_section_lines
+from .plan_view import PlanViews
 from .preferences import get_relative, load_preferences, save_preferences
 from .splitter import Splitter
 
@@ -39,6 +37,8 @@ FILE_FILTER = "Lines plan (*.json)"
 # the surface can follow the mouse
 ROW_COUNT = 200
 ROW_COUNT_DRAGGING = 80
+# Corrections of the other lines. While dragging, a small gap may remain
+ITERATIONS_DRAGGING = 2
 
 
 class EditCommand(QtGui.QUndoCommand):
@@ -68,14 +68,14 @@ class Window(QtWidgets.QMainWindow):
         self._lines = Lines()
         self._filename = None
         self._is_fitted = False
-        self._point_frames = []
-        # Frames that were changed since their splines were fitted
+        self._point_lines = {}  # Points to which the splines are fitted, by line
+        # Lines that were changed since their splines were fitted
         self._changed = set()
-        # Frames with splines that were changed since their points were on these
+        # Lines with splines that were changed since their points were on these
         self._unsynchronized = set()
         self._skin = None
-        self._selected = None  # Index of a frame
-        self._selected_section = None  # Index in the waterlines and verticals
+        self._selected = None  # Index in the frames, waterlines and verticals
+        self._moved = []  # Lines that moved with the one that is dragged
         self._before = None
 
         self._plan_views = PlanViews()
@@ -86,8 +86,7 @@ class Window(QtWidgets.QMainWindow):
         self._action_panel.started.connect(self._plan_views.main_view.finish_keys)
         self._plan_views.selection_changed.connect(self._action_panel.refresh)
         main_view = self._plan_views.main_view
-        main_view.frame_clicked.connect(self._on_frame_clicked)
-        main_view.section_clicked.connect(self._on_section_clicked)
+        main_view.line_clicked.connect(self._on_line_clicked)
         main_view.drag_started.connect(self._on_drag_started)
         main_view.point_dragged.connect(self._on_point_dragged)
         main_view.drag_finished.connect(self._on_drag_finished)
@@ -118,53 +117,44 @@ class Window(QtWidgets.QMainWindow):
     def _create_actions(self):
         """Create the actions of the panel in the order in which they are shown"""
 
-        def is_available():
+        def is_selected():
             return self._selected is not None
 
-        def is_line_selected():
-            return self._selected is not None or self._selected_section is not None
-
-        def is_enabled():
-            return self._lines.frames[self._selected] in self._changed
+        def is_changed():
+            return self._get_selected_line() in self._changed
 
         def is_synchronized():
-            line = self._get_selected_line()
-            if isinstance(line, Frame):
-                return line not in self._unsynchronized
-            # Points that refer to a frame can't move
-            return not any(isinstance(p, (Frame, FrameTop)) for p in line.points)
+            return self._get_selected_line() not in self._unsynchronized
 
         return [
             Action(
                 "Add",
                 "Add a frame, waterline or vertical",
                 self._add,
-                lambda: not is_line_selected(),
+                lambda: not is_selected(),
             ),
             Action(
                 "Spline",
                 "Fit the splines to the points again",
                 self._fit_splines,
-                is_available,
-                is_enabled,
+                is_selected,
+                is_changed,
             ),
             Action(
                 "Adjust",
                 "Move the points to the spline",
                 self._adjust_points,
-                is_available,
-                is_enabled,
+                is_selected,
+                is_changed,
             ),
             Action(
                 "Redist",
                 "Redistribute the points by curvature",
                 self._redistribute_points,
-                is_line_selected,
+                is_selected,
                 is_synchronized,
             ),
-            Action(
-                "Delete", "Remove the selected line", self._delete, is_line_selected
-            ),
+            Action("Delete", "Remove the selected line", self._delete, is_selected),
         ]
 
     def _create_statuses(self):
@@ -172,26 +162,18 @@ class Window(QtWidgets.QMainWindow):
 
         def get_offset():
             line = self._get_selected_line()
-            if line is None:
+            if not line:
                 return None
-            if isinstance(line, Frame):
-                offset = line.x
-            else:
-                offset = line.z if isinstance(line, Waterline) else line.y
-            return f"{offset:.7g}"
+            _, name, _ = PLANES[type(line)]
+            return f"{getattr(line, name):.7g}"
 
         def get_point_count():
-            if self._selected is not None:
-                return len(self._point_frames[self._selected].yz)
             line = self._get_selected_line()
-            return None if line is None else len(line.points)
+            return len(self._point_lines[line]) if line else None
 
         def get_control_point_count():
             line = self._get_selected_line()
-            if line is None:
-                return None
-            # The others go through their points
-            return len(get_control_points(line)) if isinstance(line, Frame) else 0
+            return len(get_control_points(line)) if line else None
 
         return [
             Status("Offset", get_offset),
@@ -201,12 +183,9 @@ class Window(QtWidgets.QMainWindow):
 
     def _get_selected_line(self):
         """Get the selected frame, waterline or vertical or None"""
-        if self._selected is not None:
-            return self._lines.frames[self._selected]
-        if self._selected_section is not None:
-            sections = self._lines.waterlines + self._lines.verticals
-            return sections[self._selected_section]
-        return None
+        if self._selected is None:
+            return None
+        return get_network_lines(self._lines)[self._selected]
 
     def _set_panel_side(self, side):
         self._panel_side = side
@@ -289,8 +268,7 @@ class Window(QtWidgets.QMainWindow):
             self._side_actions[side] = action
 
     def _update_title(self, *_):
-        lines = self._lines
-        has_lines = bool(lines.frames + lines.waterlines + lines.verticals)
+        has_lines = bool(get_network_lines(self._lines))
         self._save_action.setEnabled(has_lines)
         self._save_as_action.setEnabled(has_lines)
         name = self._filename.name if self._filename else "New"
@@ -331,22 +309,23 @@ class Window(QtWidgets.QMainWindow):
         """Open a lines plan. Fits splines to frames that don't have any"""
         try:
             lines = load_lines_plan(filename)
-            if not lines.frames + lines.waterlines + lines.verticals:
+            network_lines = get_network_lines(lines)
+            if not network_lines:
                 raise ValueError("File has no frames")
-            to_fit = [frame for frame in lines.frames if not frame.splines]
-            point_frames = [get_point_frame(frame) for frame in lines.frames]
-            if len(to_fit) == len(lines.frames):
+            to_fit = [line for line in network_lines if not line.splines]
+            point_lines = {line: get_point_line(line) for line in network_lines}
+            if all(frame in to_fit for frame in lines.frames):
                 lines.fit_splines()
-            else:
-                for frame in to_fit:
-                    frame.fit_splines()
+            for line in to_fit:
+                if not line.splines:
+                    line.fit_splines()
         except (OSError, ValueError, KeyError, TypeError) as e:
             self._show_error(f"Can't open {filename}:\n{e}")
             return
         self._lines = lines
         self._filename = Path(filename)
         self._is_fitted = bool(to_fit)
-        self._point_frames = point_frames
+        self._point_lines = point_lines
         self._changed = set()
         self._unsynchronized = set()
         self._undo_stack.clear()
@@ -363,10 +342,8 @@ class Window(QtWidgets.QMainWindow):
         except ValueError:
             self._skin = None  # Only show the frames
         self._selected = None
-        self._selected_section = None
         self._plan_views.set_lines(lines)
-        sections = get_section_lines(lines)
-        self._hull_view.set_frames(lines.frames, self._get_patches(), sections, is_new)
+        self._hull_view.set_lines(lines, self._get_patches(), is_new)
         self._action_panel.refresh()
         self._update_title()
 
@@ -411,136 +388,186 @@ class Window(QtWidgets.QMainWindow):
         self._undo_stack.setClean()
         self._update_title()
 
-    def _on_frame_clicked(self, index):
+    def _on_line_clicked(self, index):
         self.select(None if index == self._selected else index)
 
-    def _on_section_clicked(self, index):
-        self.select_section(None if index == self._selected_section else index)
-
     def _on_step_clicked(self, step):
-        if self._selected is not None:
-            self.select(self._selected + step)
-        else:
-            self.select_section(self._selected_section + step)
+        self.select(self._selected + step)
 
     def select(self, index):
-        """Select the frame to edit or, with None, no line"""
-        self._selected = index
-        self._selected_section = None
-        frame, points, frame_points = None, [], []
-        if index is not None:
-            frame = self._lines.frames[index]
-            points = get_control_points(frame)
-            frame_points = self._point_frames[index].yz
-        self._plan_views.select(index, points, frame_points)
-        self._plan_views.select_section(None)
-        self._hull_view.select(index, frame)
-        self._hull_view.select_section(None)
-        self._action_panel.refresh()
+        """Select the line to edit or, with None, no line
 
-    def select_section(self, index):
-        """Select a waterline or vertical or, with None, no line
-
-        :param index: Index in the list with the waterlines and then the verticals
+        :param index: Index in the list of frames, waterlines and verticals
         """
-        self.select(None)
-        self._selected_section = index
-        self._plan_views.select_section(index)
-        self._hull_view.select_section(index)
+        self._selected = index
+        self._plan_views.select(index, *self._get_points())
+        self._hull_view.select(index)
         self._action_panel.refresh()
 
-    def _get_state(self):
-        """Get what can be changed of the selected frame"""
-        frame = self._lines.frames[self._selected]
-        point_frame = self._point_frames[self._selected]
-        points = point_frame.yz, point_frame.chines
-        flags = frame in self._changed, frame in self._unsynchronized
-        return copy.deepcopy((frame.splines, points, flags))
+    def _get_points(self):
+        """Get the control points and the points of the selected line"""
+        line = self._get_selected_line()
+        if not line:
+            return [], []
+        return get_control_points(line), self._point_lines[line].points
 
-    def _set_state(self, index, state):
-        """Set what can be changed of a frame"""
-        frame = self._lines.frames[index]
-        frame.splines, points, flags = copy.deepcopy(state)
-        frame.update_from_splines()
-        self._point_frames[index].yz, self._point_frames[index].chines = points
-        for frames, flag in zip((self._changed, self._unsynchronized), flags):
-            if flag:
-                frames.add(frame)
-            else:
-                frames.discard(frame)
+    def _get_plan(self):
+        """Get everything of the lines plan that can be changed
+
+        The lists of points in it are never changed, but replaced.
+
+        :return: Tuple with the objects in the lines plan, the points of the lines that
+            refer to these and the state of each object
+        """
+        lines = self._lines
+        objects = lines.frames[:], lines.waterlines[:], lines.verticals[:]
+        curves = [
+            (curve, curve.points[:], curve.chines[:])
+            for curve in (lines.center_line, lines.deck_line)
+            if curve
+        ]
+        states = {line: self._get_state(line) for line in get_network_lines(lines)}
+        return objects, curves, states
+
+    def _get_state(self, line):
+        splines = [(s.points, s.degree, s.knots) for s in line.splines]
+        point_line = self._point_lines[line]
+        flags = line in self._changed, line in self._unsynchronized
+        return splines, point_line.points, point_line.chines, flags
+
+    def _push(self, before, selected=None):
+        """Make a change of the lines plan one that can be undone. Updates the views
+
+        :param before: The result of `_get_plan` before the change
+        :param selected: Line to select after the change and after it's undone
+        """
+        after = self._get_plan()
+        changed = [
+            line
+            for line, state in after[2].items()
+            if line in before[2] and state != before[2][line]
+        ]
+        has_other_lines = before[0] != after[0]
+        set_plan = partial(self._set_plan, selected, changed, has_other_lines)
+        self._undo_stack.push(EditCommand(set_plan, before, after))
+
+    def _set_plan(self, selected, changed, has_other_lines, plan):
+        """Set everything of the lines plan that can be changed
+
+        :param selected: Line to select or None
+        :param changed: Lines that have another state
+        :param has_other_lines: Whether lines were added or removed
+        :param plan: Result of `_get_plan`
+        """
+        objects, curves, states = plan
+        lines = self._lines
+        lines.frames, lines.waterlines, lines.verticals = (
+            items[:] for items in objects
+        )
+        for curve, points, chines in curves:
+            curve.points, curve.chines = points[:], chines[:]
+        for line in changed:
+            splines, points, chines, flags = states[line]
+            line.splines = [BSpline(*spline) for spline in splines]
+            line.update_from_splines()
+            self._point_lines[line].points = points
+            self._point_lines[line].chines = chines
+            for items, flag in zip((self._changed, self._unsynchronized), flags):
+                if flag:
+                    items.add(line)
+                else:
+                    items.discard(line)
+        if has_other_lines:
+            self._show_lines()
+        else:
+            self._update_views(changed)
+        index = None
+        if selected:
+            index = get_network_lines(lines).index(selected)
         if index != self._selected:
             self.select(index)
-        self._update_views()
 
-    def _update_views(self, row_count=ROW_COUNT):
-        frame = self._lines.frames[self._selected]
-        self._plan_views.update_selected(get_control_points(frame))
-        self._plan_views.main_view.set_frame_points(
-            self._point_frames[self._selected].yz
-        )
-        self._hull_view.update_frame(self._selected, frame)
-        self._hull_view.update_surface(self._get_patches(row_count))
+    def _update_views(self, changed, row_count=ROW_COUNT):
+        """Update the views after a change of lines"""
+        lines = get_network_lines(self._lines)
+        indices = [lines.index(line) for line in changed]
+        self._plan_views.update_lines(indices, *self._get_points())
+        self._hull_view.update_lines(indices)
+        if any(isinstance(line, Frame) for line in changed):
+            self._hull_view.update_surface(self._get_patches(row_count))
         self._action_panel.refresh()
 
-    def _on_drag_started(self):
-        self._before = self._get_state()
+    def _connect(self, fixed=()):
+        """Move the other lines after a change, so lines that cross remain connected
 
-    def _on_point_dragged(self, index, y, z):
-        move_control_point(self._lines.frames[self._selected], index, (y, z))
-        self._update_views(ROW_COUNT_DRAGGING)
+        :param fixed: Lines that don't move
+        """
+        lines = get_network_lines(self._lines)
+        previous = {
+            line: [BSpline(s.points, s.degree, s.knots) for s in line.splines]
+            for line in lines
+        }
+        for line in Network(self._lines).connect(fixed):
+            move_points(line, self._point_lines[line], previous[line])
+
+    def _on_drag_started(self):
+        self._before = self._get_plan()
+        self._moved = []
+
+    def _on_point_dragged(self, index, *point):
+        line = self._get_selected_line()
+        # The other lines move from where these were at the start, so the result doesn't
+        # depend on the path of the point
+        _, _, states = self._before
+        for other in self._moved:
+            for spline, (points, *_) in zip(other.splines, states[other][0]):
+                spline.points = points
+        move_control_point(line, index, point)
+        previous = self._moved
+        self._moved = Network(self._lines).connect([line], ITERATIONS_DRAGGING)
+        returned = [other for other in previous if other not in self._moved]
+        for other in returned:
+            other.update_from_splines()
+        self._update_views([line, *self._moved, *returned], ROW_COUNT_DRAGGING)
 
     def _on_drag_finished(self):
-        splines, _, _ = self._before
-        frame = self._lines.frames[self._selected]
-        if [s.points for s in frame.splines] != [s.points for s in splines]:
-            self._changed.add(frame)
-            self._unsynchronized.add(frame)
-            self._push_edit(self._before)
-
-    def _push_edit(self, before):
-        """Make the change of the selected frame one that can be undone"""
-        set_state = partial(self._set_state, self._selected)
-        self._undo_stack.push(EditCommand(set_state, before, self._get_state()))
+        line = self._get_selected_line()
+        _, _, states = self._before
+        if self._get_state(line) == states[line]:
+            return
+        # Without the small gaps that remained while dragging
+        for other in self._moved:
+            for spline, (points, *_) in zip(other.splines, states[other][0]):
+                spline.points = points
+            other.update_from_splines()
+        self._connect([line])
+        self._changed.add(line)
+        self._unsynchronized.add(line)
+        self._push(self._before, line)
 
     def _fit_splines(self):
-        """Fit the splines of the selected frame to its points again"""
-        frame, before = self._lines.frames[self._selected], self._get_state()
-        fit_splines(frame, self._point_frames[self._selected])
-        self._changed.discard(frame)
-        self._unsynchronized.discard(frame)
-        self._push_edit(before)
+        """Fit the splines of the selected line to its points again"""
+        line, before = self._get_selected_line(), self._get_plan()
+        fit_splines(line, self._point_lines[line])
+        self._connect([line])
+        self._changed.discard(line)
+        self._unsynchronized.discard(line)
+        self._push(before, line)
 
     def _adjust_points(self):
-        """Move the points of the selected frame to its splines"""
-        frame, before = self._lines.frames[self._selected], self._get_state()
-        adjust_points(frame, self._point_frames[self._selected])
-        self._changed.add(frame)
-        self._unsynchronized.discard(frame)
-        self._push_edit(before)
+        """Move the points of the selected line to its splines"""
+        line, before = self._get_selected_line(), self._get_plan()
+        adjust_points(line, self._point_lines[line])
+        self._changed.add(line)
+        self._unsynchronized.discard(line)
+        self._push(before, line)
 
     def _redistribute_points(self):
         """Move the points of the selected line to where it has the most curvature"""
-        line = self._get_selected_line()
-        if isinstance(line, Frame):
-            before = self._get_state()
-            redistribute_points(line, self._point_frames[self._selected])
-            self._changed.add(line)
-            self._push_edit(before)
-            return
-        set_points = partial(self._set_section_points, self._selected_section)
-        before = line.points, line.chines
-        after = distribute_by_curvature(line.get_splines(), len(line.points))
-        self._undo_stack.push(EditCommand(set_points, before, after))
-
-    def _set_section_points(self, index, state):
-        """Set the points and chines of a waterline or vertical"""
-        if index != self._selected_section:
-            self.select_section(index)
-        line = self._get_selected_line()
-        line.points, line.chines = (items[:] for items in state)
-        self._plan_views.update_sections()
-        self._hull_view.update_sections(get_section_lines(self._lines))
-        self._action_panel.refresh()
+        line, before = self._get_selected_line(), self._get_plan()
+        redistribute_points(line, self._point_lines[line])
+        self._changed.add(line)
+        self._push(before, line)
 
     def _add(self):
         """Ask for the properties of a new object in the plane of the 2D view"""
@@ -556,57 +583,33 @@ class Window(QtWidgets.QMainWindow):
         :param offset: Position of the plane on the axis
         :param count: Number of points
         """
-        before = self._get_contents()
+        lines, before = self._lines, self._get_plan()
+        create, add = {
+            "X": (create_frame, lines.add_frame),
+            "Y": (create_vertical, lines.add_vertical),
+            "Z": (create_waterline, lines.add_waterline),
+        }[axis]
+        has_hull = get_skin(lines) is not None
         try:
-            if axis == "X":
-                frame, point_frame = create_frame(self._lines, offset, count)
-                self._lines.add_frame(frame)
-                index = self._lines.frames.index(frame)
-                self._point_frames.insert(index, point_frame)
-            elif axis == "Y":
-                vertical = create_vertical(self._lines, offset, count)
-                self._lines.add_vertical(vertical)
-            else:
-                waterline = create_waterline(self._lines, offset, count)
-                self._lines.add_waterline(waterline)
+            line, point_line = create(lines, offset, count)
+            add(line)
         except ValueError as e:
             self._show_error(f"Can't add this:\n{e}")
             return
-        self._push_contents(before)
+        self._point_lines[line] = point_line
+        if has_hull:
+            # The new line moves first and the others just close the gaps that remain
+            self._connect([other for other in before[2]])
+            self._connect()
+        self._push(before)
 
     def _delete(self):
         """Remove the selected frame, waterline or vertical"""
-        lines, before = self._lines, self._get_contents()
-        index = self._selected_section
-        if self._selected is not None:
-            lines.remove_frame(lines.frames[self._selected])
-            self._point_frames.pop(self._selected)
-        elif index < len(lines.waterlines):
-            lines.waterlines.pop(index)
+        line, before = self._get_selected_line(), self._get_plan()
+        if isinstance(line, Frame):
+            self._lines.remove_frame(line)
         else:
-            lines.verticals.pop(index - len(lines.waterlines))
-        self._push_contents(before)
-
-    def _push_contents(self, before):
-        """Make the change of the objects in the lines plan one that can be undone"""
-        command = EditCommand(self._set_contents, before, self._get_contents())
-        self._undo_stack.push(command)
-
-    def _get_contents(self):
-        """Get which objects are in the lines plan. Doesn't copy the objects"""
-        lines = self._lines
-        curves = [curve for curve in (lines.center_line, lines.deck_line) if curve]
-        curves += lines.waterlines + lines.verticals
-        curves = [(curve, curve.points[:], curve.chines[:]) for curve in curves]
-        objects = (self._point_frames, lines.frames, lines.waterlines, lines.verticals)
-        return [items[:] for items in objects], curves
-
-    def _set_contents(self, contents):
-        objects, curves = contents
-        lines = self._lines
-        self._point_frames, lines.frames, lines.waterlines, lines.verticals = (
-            items[:] for items in objects
-        )
-        for curve, points, chines in curves:
-            curve.points, curve.chines = points[:], chines[:]
-        self._show_lines()
+            for items in (self._lines.waterlines, self._lines.verticals):
+                if line in items:
+                    items.remove(line)
+        self._push(before)

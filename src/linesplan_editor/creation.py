@@ -3,8 +3,9 @@
 import numpy as np
 
 from linesplan import Frame, Skin, Vertical, Waterline
+from linesplan.lines import Curve
 
-from .control import get_point_frame
+from .control import get_point_line
 from .distribution import divide_count
 
 # Limits of the x, y and z of a new plan
@@ -14,6 +15,9 @@ DEFAULT_LIMITS = np.array([[0.0, 0.0, 0.0], [10.0, 1.0, 1.0]])
 # only checking if there is a surface
 ROW_COUNT = 400
 ROW_COUNT_CHECK = 20
+
+# Waterlines and verticals have a chine where these turn more than this angle (radians)
+CHINE_ANGLE = np.radians(45)
 
 
 def get_skin(lines):
@@ -39,16 +43,16 @@ def create_frame(lines, x, count):
     """Create a frame that fits the hull shape or else is a straight line
 
     :param count: Number of points
-    :return: Tuple of a frame with splines and its point frame
+    :return: Tuple of a frame with splines and its point line
     :raises ValueError: When there is a hull shape, but not at this position
     """
     skin = get_skin(lines)
     if not skin:
         low, high = _get_limits(lines)
         frame = Frame(np.linspace(low[1:], high[1:], count).tolist(), x=x)
-        point_frame = get_point_frame(frame)
+        point_line = get_point_line(frame)
         frame.fit_splines()
-        return frame, point_frame
+        return frame, point_line
 
     nearest = min(lines.frames, key=lambda frame: abs(frame.x - x))
     is_beyond = not lines.frames[0].x < x < lines.frames[-1].x
@@ -58,37 +62,60 @@ def create_frame(lines, x, count):
         frame.chines = nearest.chines[:]
     else:
         frame = skin.get_frame(x)
-    sections = [np.asarray(section) for section in frame.sections()]
-    point_frame = Frame(x=x)
-    lengths = [_get_distances(section)[-1] for section in sections]
-    for section, size in zip(sections, divide_count(lengths, count)):
-        if point_frame.yz:
-            point_frame.chines.append(len(point_frame.yz) - 1)
-        line = _get_points(section, size)
-        point_frame.yz += line[1 if point_frame.yz else 0 :]
+    point_line = _get_point_line(frame, count)
     # Fit to the surface itself. It's more accurate than the points
     frame.fit_splines([len(spline.points) for spline in nearest.splines])
-    return frame, point_frame
+    return frame, point_line
 
 
 def create_waterline(lines, z, count):
-    """Create a waterline that fits the hull shape or else is a straight line"""
+    """Create a waterline that fits the hull shape or else is a straight line
+
+    For parameters and result, see `create_frame`"""
     skin = get_skin(lines)
     if skin:
-        return Waterline(_get_points(skin.get_waterline(z).points, count), z)
-    low, high = _get_limits(lines)
-    points = np.linspace([low[0], high[1]], [high[0], high[1]], count)
-    return Waterline(points.tolist(), z)
+        waterline = skin.get_waterline(z)
+        waterline.chines = _find_chines(waterline.points)
+    else:
+        low, high = _get_limits(lines)
+        waterline = Waterline([[low[0], high[1]], [high[0], high[1]]], z)
+    point_line = _get_point_line(waterline, count)
+    waterline.fit_splines()
+    return waterline, point_line
 
 
 def create_vertical(lines, y, count):
-    """Create a vertical that fits the hull shape or else is a straight line"""
+    """Create a vertical that fits the hull shape or else is a straight line
+
+    For parameters and result, see `create_frame`"""
     skin = get_skin(lines)
     if skin:
-        return Vertical(_get_points(skin.get_vertical(y).points, count), y)
-    low, high = _get_limits(lines)
-    points = np.linspace([low[0], low[2]], [high[0], low[2]], count)
-    return Vertical(points.tolist(), y)
+        vertical = skin.get_vertical(y)
+        vertical.chines = _find_chines(vertical.points)
+    else:
+        low, high = _get_limits(lines)
+        vertical = Vertical([[low[0], low[2]], [high[0], low[2]]], y)
+    point_line = _get_point_line(vertical, count)
+    vertical.fit_splines()
+    return vertical, point_line
+
+
+def _find_chines(points):
+    steps = np.diff(points, axis=0)
+    turns = np.diff(np.unwrap(np.arctan2(steps[:, 1], steps[:, 0])))
+    return (np.flatnonzero(np.abs(turns) > CHINE_ANGLE) + 1).tolist()
+
+
+def _get_point_line(line, count):
+    """Get a number of points at equal distances on the sections of a line"""
+    sections = list(line.sections())
+    lengths = [_get_distances(section)[-1] for section in sections]
+    result = Curve()
+    for section, size in zip(sections, divide_count(lengths, count)):
+        if result.points:
+            result.chines.append(len(result.points) - 1)
+        result.points += _get_points(section, size)[1 if result.points else 0 :]
+    return result
 
 
 def _get_limits(lines):

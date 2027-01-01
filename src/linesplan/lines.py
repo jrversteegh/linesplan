@@ -1,7 +1,7 @@
 import copy
 import json
 import sys
-from bisect import bisect_left, insort_left
+from bisect import bisect_left, bisect_right, insort_left
 from itertools import zip_longest
 
 import matplotlib.pyplot as plt
@@ -114,13 +114,14 @@ class BSpline(Object):
             raise ValueError("B-spline knots should be clamped at both ends")
 
     @classmethod
-    def fit(cls, line, count=10):
-        """Create B-spline with uniform knots by least squares fit to a line
+    def fit(cls, line, count=10, knots=None):
+        """Create B-spline by least squares fit to a line
 
         The spline starts and ends exactly at the outer points of the line.
 
         :param line: Line (list of points) to fit
         :param count: Number of control points
+        :param knots: List of knots from 0 to 1. Uniform when not provided
         """
         line = np.asarray(line, dtype=float)
         lengths = np.linalg.norm(line[1:] - line[:-1], axis=1)
@@ -130,7 +131,8 @@ class BSpline(Object):
         ts /= ts[-1]
 
         points = np.zeros((count, line.shape[1]))
-        result = cls(points)
+        degree = None if knots is None else len(knots) - count - 1
+        result = cls(points, degree, knots)
         points[0], points[-1] = line[0], line[-1]
         if count > 2:
             a = interpolate.BSpline.design_matrix(ts, result.knots, result.degree)
@@ -141,6 +143,30 @@ class BSpline(Object):
             points[1:-1] = np.linalg.lstsq(a[:, 1:-1], b, rcond=None)[0]
         result.points = points.tolist()
         return result
+
+    @classmethod
+    def fit_within(cls, line, tolerance, max_count=30):
+        """Create B-spline by fitting it to a line with more knots where it needs these
+
+        :param line: Line (list of points) to fit
+        :param tolerance: Maximum distance between the points and the spline
+        :param max_count: Number of control points at which to stop
+        """
+        line = np.asarray(line, dtype=float)
+        ts = np.concatenate(
+            ([0.0], np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1)))
+        )
+        ts /= max(ts[-1], 1e-300)
+        inner = [0.0, 0.5, 1.0]
+        while True:
+            knots = [0.0] * 4 + inner + [1.0] * 4
+            result = cls.fit(line, len(inner) + 3, knots)
+            spline = interpolate.BSpline(knots, np.asarray(result.points), 4)
+            distances = np.linalg.norm(spline(ts) - line, axis=1)
+            if distances.max() <= tolerance or len(result.points) >= max_count:
+                return result
+            index = bisect_right(inner, ts[distances.argmax()], 1, len(inner) - 1)
+            inner.insert(index, (inner[index - 1] + inner[index]) / 2)
 
     @classmethod
     def through(cls, line):
@@ -160,7 +186,7 @@ class BSpline(Object):
     def scale(self, factor):
         """Scale the spline
 
-        :param factor: Factor to scale by
+        :param factor: Factor to scale by. Either a number or one for each coordinate
         """
         self.points = (np.asarray(self.points) * factor).tolist()
 
@@ -238,16 +264,9 @@ class Frame(Chined):
 
     def update_from_splines(self):
         """Derive points and chines from the splines, if there are any"""
-        if not self.splines:
-            return
-        self.check_splines()
-        yz = self.splines[0].to_line()
-        chines = []
-        for spline in self.splines[1:]:
-            chines.append(len(yz) - 1)
-            yz += spline.to_line()[1:]
-        self.yz = yz
-        self.chines = chines
+        if self.splines:
+            self.check_splines()
+            self.yz, self.chines = _join_splines(self.splines)
 
     def fit_splines(self, counts=10):
         """Create splines by fitting them to the sections of the frame
@@ -282,11 +301,7 @@ class Frame(Chined):
 
     def check_splines(self):
         """Raise ValueError when the splines don't connect"""
-        for i, (s1, s2) in enumerate(zip(self.splines[:-1], self.splines[1:])):
-            if not np.allclose(s1.points[-1], s2.points[0], rtol=0, atol=1e-9):
-                raise ValueError(
-                    f"Splines {i} and {i + 1} of frame at x={self.x} don't connect"
-                )
+        _check_splines(self.splines, f"frame at x={self.x}")
 
     def _check_no_splines(self):
         if self.splines:
@@ -369,7 +384,11 @@ class Curve(Chined):
     """Lengthwise curve: base of verticals, waterlines and the deck line
 
     Its points are either coordinates or frames. A frame stands for the point where the
-    curve crosses that frame, so the curve follows the frame when that changes."""
+    curve crosses that frame, so the curve follows the frame when that changes.
+
+    A curve can have a list of B-splines, that connect at the chines. When it has splines,
+    these define the curve: points and chines are derived from them. Otherwise, it goes
+    through its points."""
 
     def __init__(self, points=()):
         """Create curve
@@ -379,6 +398,7 @@ class Curve(Chined):
         super().__init__()
         self.points = list(points)
         self.chines = []
+        self.splines = []
 
     def _get_crossing(self, frame):
         raise NotImplementedError
@@ -399,7 +419,9 @@ class Curve(Chined):
         return [self._get_coordinates(p) for p in self.points]
 
     def _scale_points(self, factors):
-        """Scale the points that don't refer to a frame"""
+        """Scale the splines and the points that don't refer to a frame"""
+        for spline in self.splines:
+            spline.scale(factors)
         self.points = [
             (
                 p
@@ -452,8 +474,36 @@ class Curve(Chined):
         yield coordinates[i:]
 
     def get_splines(self):
-        """Get list with a B-spline through the points of each section"""
-        return [BSpline.through(section) for section in self.sections()]
+        """Get list with a B-spline for each section
+
+        Without own splines, these go through the points."""
+        return self.splines or [BSpline.through(s) for s in self.sections()]
+
+    def update_from_splines(self):
+        """Derive points and chines from the splines, if there are any"""
+        if self.splines:
+            _check_splines(self.splines, type(self).__name__.lower())
+            self.points, self.chines = _join_splines(self.splines)
+
+    def fit_splines(self, tolerance=5e-4):
+        """Create splines by fitting them to the curve
+
+        Points and chines of the curve are replaced by those of the splines. A straight
+        section between chines gets just 2 control points.
+
+        :param tolerance: Maximum distance between the curve and the splines, relative to
+            the length of the curve
+        """
+        lines = [spline.to_line() for spline in self.get_splines()]
+        tolerance *= float(sum(sum(line_lengths(line)) for line in lines))
+        self.splines = []
+        for line in lines:
+            ends = [line[0], line[-1]]
+            if len(lines) > 1 and line_distance(line, ends) <= tolerance:
+                self.splines.append(BSpline(ends))
+            else:
+                self.splines.append(BSpline.fit_within(line, tolerance))
+        self.update_from_splines()
 
     def to_line(self):
         """Convert to a list of points on the splines"""
@@ -819,11 +869,8 @@ def load_lines_plan(filename):
             frame.yz = f["yz"]
             if "chines" in f:
                 frame.chines = f["chines"]
-            if "splines" in f:
-                frame.splines = [
-                    BSpline(s["points"], s["degree"], s["knots"]) for s in f["splines"]
-                ]
-                frame.check_splines()
+            frame.splines = _load_splines(f)
+            frame.check_splines()
             result.frames.append(frame)
         for name, cls in (("center_line", Vertical), ("deck_line", DeckLine)):
             if name in data:
@@ -845,11 +892,40 @@ def load_lines_plan(filename):
                 ]
                 curve = cls(points, c[axis])
                 curve.chines = c["chines"]
+                curve.splines = _load_splines(c)
+                curve.update_from_splines()
                 getattr(result, name).append(curve)
         if "transom" in data:
             result.transom = Line(data["transom"]["xyz"])
             result.transom.chines = data["transom"]["chines"]
     return result
+
+
+def _join_splines(splines):
+    """Get the points on splines that connect and the indices of the chines"""
+    points, chines = splines[0].to_line(), []
+    for spline in splines[1:]:
+        chines.append(len(points) - 1)
+        points += spline.to_line()[1:]
+    return points, chines
+
+
+def _check_splines(splines, name):
+    for i, (s1, s2) in enumerate(zip(splines[:-1], splines[1:])):
+        if not np.allclose(s1.points[-1], s2.points[0], rtol=0, atol=1e-9):
+            raise ValueError(f"Splines {i} and {i + 1} of {name} don't connect")
+
+
+def _load_splines(data):
+    return [
+        BSpline(s["points"], s["degree"], s["knots"]) for s in data.get("splines", [])
+    ]
+
+
+def _save_splines(splines):
+    """Get dictionary for the splines. Empty when there aren't any"""
+    data = [{"degree": s.degree, "knots": s.knots, "points": s.points} for s in splines]
+    return {"splines": data} if data else {}
 
 
 def _insert_in_order(items, item, name):
@@ -921,12 +997,14 @@ def _save_reference(point, coordinates, indices):
 
 
 def _save_curve(curve, indices):
+    curve.update_from_splines()
     return {
         "points": [
             _save_reference(point, coordinates, indices)
             for point, coordinates in zip(curve.points, curve.coordinates)
         ],
         "chines": curve.chines,
+        **_save_splines(curve.splines),
     }
 
 
@@ -945,12 +1023,7 @@ def save_lines_plan(lines, filename):
     for frame in lines.frames:
         frame.update_from_splines()
         frame_data = {"x": frame.x, "yz": frame.yz, "chines": frame.chines}
-        if frame.splines:
-            frame_data["splines"] = [
-                {"degree": s.degree, "knots": s.knots, "points": s.points}
-                for s in frame.splines
-            ]
-        data["frames"].append(frame_data)
+        data["frames"].append({**frame_data, **_save_splines(frame.splines)})
     # Frames that were removed from the lines plan are saved as coordinates
     indices = {id(frame): i for i, frame in enumerate(lines.frames)}
     for name in ("center_line", "deck_line"):

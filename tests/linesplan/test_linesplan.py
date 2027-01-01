@@ -27,6 +27,18 @@ class TestLines(unittest.TestCase):
 
 class TestBSpline(unittest.TestCase):
 
+    def test_fit_within(self):
+        xs = np.linspace(0, 10, 400)
+        line = np.column_stack((xs, 1 - np.exp(-4 * xs)))
+        for tolerance in (0.05, 1e-3):
+            spline = BSpline.fit_within(line, tolerance)
+            self.assertLess(line_distance(line, spline.to_line()), 2 * tolerance + 1e-3)
+            self.assertLess(len(spline.points), 30)
+            self.assertEqual([0, 0], spline.points[0])
+            # More knots where the line turns
+            self.assertLess(np.median(spline.knots[5:-5]), 0.3)
+        self.assertEqual(8, len(BSpline.fit_within(line, 0, max_count=8).points))
+
     def test_defaults(self):
         points = [[0, 0], [1, 0], [2, 1], [2, 2], [2, 3], [1, 4]]
         spline = BSpline(points)
@@ -285,6 +297,36 @@ class TestCenterLine(unittest.TestCase):
         self.assertEqual([1, 2, 3], [w.z for w in loaded.waterlines])
         self.assertEqual([[0, 2], [1, 4], [2, 2]], loaded.waterlines[0].points)
         self.assertEqual(1, vertical.y)
+
+    def test_curve_splines(self):
+        ts = np.linspace(0, np.pi, 50)
+        arc = np.column_stack((3 - 3 * np.cos(ts), 0.1 + np.sin(ts))).tolist()
+        waterline = Waterline([[0, 0], *arc, [6, 0]], 1)
+        waterline.chines = [1, 50]
+        line = waterline.to_line()
+        waterline.fit_splines(1e-3)
+        counts = [len(spline.points) for spline in waterline.splines]
+        # The ends are straight
+        self.assertEqual([2, 2], [counts[0], counts[2]])
+        self.assertLess(counts[1], 20)
+        self.assertLess(line_distance(line, waterline.to_line()), 0.01)
+        self.assertEqual(waterline.points, waterline.to_line())
+        self.assertEqual([0.0, 0.1], waterline.points[waterline.chines[0]])
+        self.lines.add_waterline(waterline)
+        filename = scriptdir / "../output/curve_splines.json"
+        self.lines.save(filename)
+        (loaded,) = load_lines_plan(filename).waterlines
+        self.assertEqual(waterline.points, loaded.points)
+        self.assertEqual(waterline.chines, loaded.chines)
+        for s1, s2 in zip(waterline.splines, loaded.splines, strict=True):
+            self.assertEqual(s1.points, s2.points)
+            self.assertEqual(s1.knots, s2.knots)
+        loaded.scale(2)
+        np.testing.assert_allclose(
+            np.array(waterline.points) * [1, 2], loaded.to_line(), atol=1e-9
+        )
+        waterline.splines[0].points[1] = [0.0, 0.5]
+        self.assertRaises(ValueError, waterline.update_from_splines)
 
     def test_no_deck(self):
         bottom, deck = self.lines.center_line.split_deck()

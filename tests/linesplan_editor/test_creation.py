@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip("linesplan_editor.creation")
 
-from linesplan import Lines, Skin, load_lines_plan
+from linesplan import Lines, Skin, Waterline, load_lines_plan
 from linesplan.lines import line_distance
 from linesplan_editor.creation import (
     create_frame,
@@ -27,10 +27,10 @@ class TestNew(unittest.TestCase):
     def test_frames(self):
         for x in (0, 4, 2, -3):
             self.assertEqual(2, get_minimum_count(self.lines, "X"))
-            frame, point_frame = create_frame(self.lines, x, 5)
+            frame, point_line = create_frame(self.lines, x, 5)
             expected = [[v, v] for v in (0, 0.25, 0.5, 0.75, 1)]
-            np.testing.assert_allclose(point_frame.yz, expected, atol=1e-9)
-            self.assertEqual(x, point_frame.x)
+            np.testing.assert_allclose(point_line.points, expected, atol=1e-9)
+            self.assertEqual(x, frame.x)
             self.assertLess(line_distance(expected, frame.yz), 1e-9)
             self.assertEqual(1, len(frame.splines))
             self.lines.add_frame(frame)
@@ -38,17 +38,19 @@ class TestNew(unittest.TestCase):
         Skin(self.lines).get_mesh()
 
     def test_curves(self):
-        waterline = create_waterline(self.lines, 0.5, 3)
+        waterline, point_line = create_waterline(self.lines, 0.5, 3)
         self.assertEqual(0.5, waterline.z)
-        self.assertEqual([[0, 1], [5, 1], [10, 1]], waterline.points)
-        vertical = create_vertical(self.lines, 0.4, 2)
+        self.assertEqual([[0, 1], [5, 1], [10, 1]], point_line.points)
+        np.testing.assert_allclose(np.transpose(waterline.points)[1], 1)
+        # Enough control points to give it a shape
+        self.assertGreater(len(waterline.splines[0].points), 4)
+        vertical, point_line = create_vertical(self.lines, 0.4, 2)
         self.assertEqual(0.4, vertical.y)
-        self.assertEqual([[0, 0], [10, 0]], vertical.points)
+        self.assertEqual([[0, 0], [10, 0]], point_line.points)
         # Uses the size of what is there
-        self.lines.add_waterline(waterline)
-        waterline.points = [[2, 3], [12, 3]]
-        waterline = create_waterline(self.lines, 0.7, 2)
-        self.assertEqual([[2, 3], [12, 3]], waterline.points)
+        self.lines.add_waterline(Waterline([[2, 3], [12, 3]], 0.5))
+        _, point_line = create_waterline(self.lines, 0.7, 2)
+        self.assertEqual([[2, 3], [12, 3]], point_line.points)
 
 
 class TestFit(unittest.TestCase):
@@ -60,14 +62,17 @@ class TestFit(unittest.TestCase):
 
     def test_frame(self):
         self.assertEqual(4, get_minimum_count(self.lines, "X"))
-        frame, point_frame = create_frame(self.lines, 5.2, 20)
-        self.assertEqual(20, len(point_frame.yz))
-        self.assertEqual(2, len(point_frame.chines))
+        frame, point_line = create_frame(self.lines, 5.2, 20)
+        self.assertEqual(20, len(point_line.points))
+        self.assertEqual(2, len(point_line.chines))
         self.assertEqual([2, 10, 4], [len(s.points) for s in frame.splines])
         surface = Skin(self.lines).get_frame(5.2)
         self.assertLess(line_distance(surface.yz, frame.yz), 2e-3)
-        for points in (point_frame, frame):
-            corners = [points.yz[i] for i in (0, *points.chines, -1)]
+        for points, chines in (
+            (point_line.points, point_line.chines),
+            (frame.yz, frame.chines),
+        ):
+            corners = [points[i] for i in (0, *chines, -1)]
             expected = [surface.yz[i] for i in (0, *surface.chines, -1)]
             np.testing.assert_allclose(corners, expected, atol=2e-3)
         # Before the first frame is just the transom
@@ -75,16 +80,24 @@ class TestFit(unittest.TestCase):
 
     def test_curves(self):
         frames = self.lines.frames[12:30:6]
-        waterline = create_waterline(self.lines, 1.5, 30)
-        vertical = create_vertical(self.lines, 1.0, 30)
-        for curve, axis, level in ((waterline, 1, 1.5), (vertical, 0, 1.0)):
-            self.assertEqual(30, len(curve.points))
+        waterline, line_1 = create_waterline(self.lines, 1.5, 30)
+        vertical, line_2 = create_vertical(self.lines, 1.0, 30)
+        # Chines at both sides of the sternpost and the stem
+        self.assertEqual(2, len(waterline.chines))
+        self.assertEqual([2, 2], [len(waterline.splines[i].points) for i in (0, 2)])
+        self.assertEqual([], vertical.chines)
+        for curve, point_line, axis, level in (
+            (waterline, line_1, 1, 1.5),
+            (vertical, line_2, 0, 1.0),
+        ):
+            self.assertEqual(30, len(point_line.points))
+            self.assertEqual(len(curve.chines), len(point_line.chines))
             line = np.array(curve.to_line())
             for frame in frames:
                 value = np.interp(frame.x, *line.T)
                 yz = np.array(frame.yz[: frame.chines[-1]])
                 expected = np.interp(level, yz[:, axis], yz[:, 1 - axis])
-                self.assertAlmostEqual(expected, value, delta=5e-3)
+                self.assertAlmostEqual(expected, value, delta=8e-3)
         self.assertRaises(ValueError, create_waterline, self.lines, 9, 5)
         self.assertRaises(ValueError, create_vertical, self.lines, 9, 5)
 
@@ -92,8 +105,8 @@ class TestFit(unittest.TestCase):
         # Without center line, the hull ends at the last frame
         lines = load_lines_plan(scriptdir / "../data/grendel_sailer.json")
         lines.fit_splines()
-        frame, point_frame = create_frame(lines, 9.5, 30)
-        self.assertEqual(30, len(point_frame.yz))
+        frame, point_line = create_frame(lines, 9.5, 30)
+        self.assertEqual(30, len(point_line.points))
         self.assertLess(line_distance(lines.frames[-1].yz, frame.yz), 2e-3)
 
 

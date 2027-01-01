@@ -1,24 +1,29 @@
-"""2D views of the lines plan in which the control points of frames can be dragged"""
+"""2D views of the lines plan in which the control points of lines can be dragged"""
 
 import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
+from linesplan import Frame, Vertical, Waterline
+from linesplan.network import PLANES, get_network_lines, to_3d
+
 from .curvature import get_curvature
 from .splitter import Splitter
 
 AXES = ("X", "Y", "Z")
+# Columns of the coordinates to the right and upwards in the views along the axes
+COLUMNS = {"X": [1, 2], "Y": [0, 2], "Z": [0, 1]}
 
-FRAME_PEN = pg.mkPen("#909090", width=1)
-LINE_PEN = pg.mkPen("#404040", width=1)
+LINE_PEN = pg.mkPen("#909090", width=1)
+END_PEN = pg.mkPen("#404040", width=1)
 SELECTED_PEN = pg.mkPen("#00798c", width=2)
 POLYGON_PEN = pg.mkPen("#d1495b", width=1, style=QtCore.Qt.PenStyle.DashLine)
 CURVATURE_PEN = pg.mkPen("#404040", width=2)
 POINT_BRUSH = pg.mkBrush("#d1495b")
 POINT_SIZE = 9
 SELECTED_POINT_SIZE = 16
-FRAME_POINT_BRUSH = pg.mkBrush("k")
-FRAME_POINT_SIZE = 4
+LINE_POINT_BRUSH = pg.mkBrush("k")
+LINE_POINT_SIZE = 4
 
 # Time in ms before a pressed arrow key repeats and between the repeats
 REPEAT_DELAY = 300
@@ -31,7 +36,7 @@ ARROW_KEYS = {
     QtCore.Qt.Key.Key_Down: (0, -1),
 }
 
-# Frames that turn less than this (radians) in total, are shown as straight
+# Lines that turn less than this (radians) in total, are shown as straight
 MIN_TURN = 0.01
 
 STEP_STYLE = """
@@ -134,14 +139,14 @@ class ControlPoints(pg.GraphItem):
             self.drag_finished.emit()
 
 
-class FramePoints(pg.ScatterPlotItem):
-    """Points of a frame to which splines are fitted"""
+class LinePoints(pg.ScatterPlotItem):
+    """Points of a line to which splines are fitted"""
 
     def __init__(self):
-        super().__init__(size=FRAME_POINT_SIZE, pen=None, brush=FRAME_POINT_BRUSH)
+        super().__init__(size=LINE_POINT_SIZE, pen=None, brush=LINE_POINT_BRUSH)
 
     def mouseClickEvent(self, event):
-        event.ignore()  # The click is for the frame
+        event.ignore()  # The click is for the line
 
 
 class PlanView(pg.PlotWidget):
@@ -149,11 +154,10 @@ class PlanView(pg.PlotWidget):
 
     The view along the X axis is the body plan, with the aft frames on the left and the
     forward frames on the right. The other views also show the lines at the ends of the
-    hull. All views show the sections: the waterlines and verticals. These can be clicked
-    in the view in which they are curved."""
+    hull. Waterlines and verticals can only be clicked in the view in which they are
+    curved."""
 
-    frame_clicked = QtCore.Signal(int)
-    section_clicked = QtCore.Signal(int)  # Index in the waterlines and verticals
+    line_clicked = QtCore.Signal(int)  # Index in the frames, waterlines and verticals
     drag_started = QtCore.Signal()
     point_dragged = QtCore.Signal(int, float, float)
     drag_finished = QtCore.Signal()
@@ -164,14 +168,13 @@ class PlanView(pg.PlotWidget):
         self.hideButtons()
         self.setAspectLocked(True)
         self._axis = axis
-        self._lines = None
+        self._plan = None
+        self._lines = []
         self._curves = []
         self._end_curves = []
-        self._section_curves = []
         self._selected = None
-        self._selected_section = None
         self._points = []
-        self._frame_points = []
+        self._line_points = []
         self._pressed_keys = set()
         # Repeated key events would pile up when the views are slower than these
         self._repeat_timer = QtCore.QTimer(self)
@@ -183,9 +186,9 @@ class PlanView(pg.PlotWidget):
         self._control_points.drag_finished.connect(self.drag_finished)
         self._control_points.selection_changed.connect(self.selection_changed)
         self.addItem(self._control_points)
-        self._frame_points_item = FramePoints()
-        self._frame_points_item.setZValue(7)
-        self.addItem(self._frame_points_item)
+        self._line_points_item = LinePoints()
+        self._line_points_item.setZValue(7)
+        self.addItem(self._line_points_item)
 
     @property
     def axis(self):
@@ -197,42 +200,39 @@ class PlanView(pg.PlotWidget):
         """Index of the selected control point or None"""
         return self._control_points.selected
 
+    @property
+    def selected_line(self):
+        return None if self._selected is None else self._lines[self._selected]
+
     def select_point(self, index):
-        """Select a control point of the selected frame or, with None, no point"""
+        """Select a control point of the selected line or, with None, no point"""
         self.finish_keys()
         self._control_points.select(index)
 
     def _get_side(self, index):
-        return -1.0 if index < len(self._curves) // 2 else 1.0
+        """Get the side on which the body plan shows a line"""
+        count = len(self._plan.frames)
+        return -1.0 if self._axis == "X" and index < count // 2 else 1.0
 
-    def _project(self, index, yz):
-        """Get points of a frame as shown in this view"""
-        yz = np.asarray(yz, dtype=float).reshape(-1, 2)
-        if len(yz) == 0:
-            return yz
-        if self._axis == "X":
-            return yz * [self._get_side(index), 1.0]
-        xs = np.full(len(yz), self._lines.frames[index].x)
-        return np.column_stack((xs, yz[:, 1 if self._axis == "Y" else 0]))
+    def _project(self, index, points=None):
+        """Get points in the plane of a line, or the line itself, as shown in this view"""
+        points = to_3d(self._lines[index], points)[:, COLUMNS[self._axis]]
+        points[:, 0] *= self._get_side(index)
+        return points
 
     def _on_dragged(self, index, horizontal, vertical):
-        # The coordinate along the axis of the view remains the same
-        y, z = self._points[index]
-        if self._axis == "X":
-            y, z = horizontal * self._get_side(self._selected), vertical
-        elif self._axis == "Y":
-            z = vertical
-        else:
-            y = vertical
-        self.point_dragged.emit(index, y, z)
+        # The coordinate along the axis of the view and the plane of the line remain the
+        # same
+        line = self._lines[self._selected]
+        (point,) = to_3d(line, self._points[index])
+        horizontal *= self._get_side(self._selected)
+        point[COLUMNS[self._axis]] = horizontal, vertical
+        _, _, axes = PLANES[type(line)]
+        self.point_dragged.emit(index, *point[list(axes)].tolist())
 
-    def _on_frame_clicked(self, index):
+    def _on_line_clicked(self, index):
         self.finish_keys()
-        self.frame_clicked.emit(index)
-
-    def _on_section_clicked(self, index):
-        self.finish_keys()
-        self.section_clicked.emit(index)
+        self.line_clicked.emit(index)
 
     def keyPressEvent(self, event):
         """Move the selected point with an arrow key
@@ -286,129 +286,92 @@ class PlanView(pg.PlotWidget):
         if axis == self._axis:
             return
         self._axis = axis
-        if self._lines:
+        if self._plan:
             self._update()
 
-    def set_lines(self, lines):
+    def set_lines(self, plan):
         """Show another lines plan"""
-        for curve in self._curves + self._end_curves + self._section_curves:
+        for curve in self._curves + self._end_curves:
             self.removeItem(curve)
-        self._lines = lines
+        self._plan = plan
+        self._lines = get_network_lines(plan)
         self._selected = None
-        self._selected_section = None
         self._points = []
-        self._frame_points = []
+        self._line_points = []
         self._control_points.select(None)
-        self._curves = [pg.PlotCurveItem(clickable=True) for _ in lines.frames]
-        for i, curve in enumerate(self._curves):
-            curve.setPen(FRAME_PEN)
-            curve.sigClicked.connect(lambda *_, i=i: self._on_frame_clicked(i))
-            self.addItem(curve)
-        self._end_curves = [pg.PlotCurveItem(pen=LINE_PEN) for _ in range(3)]
-        count = len(lines.waterlines) + len(lines.verticals)
-        self._section_curves = [
-            pg.PlotCurveItem(pen=FRAME_PEN, connect="finite") for _ in range(count)
+        self._curves = [
+            pg.PlotCurveItem(pen=LINE_PEN, connect="finite") for _ in self._lines
         ]
-        for i, curve in enumerate(self._section_curves):
-            curve.sigClicked.connect(lambda *_, i=i: self._on_section_clicked(i))
-        for curve in self._end_curves + self._section_curves:
+        for i, curve in enumerate(self._curves):
+            curve.sigClicked.connect(lambda *_, i=i: self._on_line_clicked(i))
+        self._end_curves = [pg.PlotCurveItem(pen=END_PEN) for _ in range(3)]
+        for curve in self._curves + self._end_curves:
             self.addItem(curve)
         self._update()
 
     def _update(self):
-        for i in range(len(self._curves)):
-            self._update_curve(i)
-        self._update_end_curves()
-        self.update_section_curves()
-        self._control_points.set_points(
-            self._project(self._selected or 0, self._points)
-        )
-        self._update_frame_points()
+        axes = {Waterline: "Z", Vertical: "Y"}
+        for line, curve in zip(self._lines, self._curves):
+            curve.setClickable(axes.get(type(line), self._axis) == self._axis)
+        self.update_lines(range(len(self._lines)))
+        self._update_points()
         self.autoRange()
 
-    def _update_frame_points(self):
-        points = self._project(self._selected or 0, self._frame_points)
-        self._frame_points_item.setData(pos=points)
+    def _update_points(self):
+        """Update the control points and the points of the selected line"""
+        points, line_points = np.empty((2, 0, 2))
+        if self._selected is not None:
+            points = self._project(self._selected, self._points)
+            line_points = self._project(self._selected, self._line_points)
+        self._control_points.set_points(points)
+        self._line_points_item.setData(pos=line_points)
 
-    def _update_curve(self, index):
-        line = self._project(index, self._lines.frames[index].yz)
-        self._curves[index].setData(line[:, 0], line[:, 1])
-
-    def _update_end_curves(self):
-        """Update the center line, transom and deck line"""
-        for curve, line in zip(self._end_curves, _get_end_lines(self._lines)):
+    def update_lines(self, indices):
+        """Update the lines with these indices and the ends of the hull after a change"""
+        for index in indices:
+            points = self._project(index)
+            if self._axis == "X" and not isinstance(self._lines[index], Frame):
+                # On both sides, like the frames. Waterlines cross the center line
+                is_waterline = isinstance(self._lines[index], Waterline)
+                gap = np.full((0 if is_waterline else 1, 2), np.nan)
+                points = np.concatenate((points, gap, points * [-1, 1]))
+            self._curves[index].setData(*points.T)
+        for curve, line in zip(self._end_curves, _get_end_lines(self._plan)):
             if self._axis == "X" or line is None:
                 curve.setData([], [])
             else:
-                curve.setData(line[:, 0], line[:, 2 if self._axis == "Y" else 1])
+                curve.setData(*line[:, COLUMNS[self._axis]].T)
 
-    def update_section_curves(self):
-        """Update the waterlines and verticals after a change"""
-        count = len(self._lines.waterlines)
-        for i, curve in enumerate(self._section_curves):
-            curve.setClickable(self._axis == ("Z" if i < count else "Y"))
-        for i, line in enumerate(get_section_lines(self._lines)):
-            if self._axis == "X":
-                # On both sides, like the frames. Waterlines cross the center line
-                gap = np.full((0 if i < count else 1, 3), np.nan)
-                line = np.concatenate((line, gap, line * [1, -1, 1]))
-            columns = {"X": (1, 2), "Y": (0, 2), "Z": (0, 1)}[self._axis]
-            self._section_curves[i].setData(*line[:, columns].T)
-
-    def select(self, index, points, frame_points=()):
-        """Show the points of a frame or, with None, of no frame
-
-        :param index: Index of the frame
-        :param points: Control points
-        :param frame_points: Points of the frame to which splines are fitted
-        """
+    def select(self, index):
+        """Highlight a line or, with None, no line"""
         if index != self._selected:
             self._control_points.select(None)
         if self._selected is not None:
-            self._curves[self._selected].setPen(FRAME_PEN)
+            self._curves[self._selected].setPen(LINE_PEN)
             self._curves[self._selected].setZValue(0)
         self._selected = index
-        self.set_frame_points(frame_points)
-        if index is None:
-            self._points = []
-            self._control_points.set_points([])
-            return
-        self._curves[index].setPen(SELECTED_PEN)
-        self._curves[index].setZValue(5)
-        self.update_selected(points)
-
-    def select_section(self, index):
-        """Highlight a waterline or vertical or, with None, neither"""
-        if self._selected_section is not None:
-            self._section_curves[self._selected_section].setPen(FRAME_PEN)
-            self._section_curves[self._selected_section].setZValue(0)
-        self._selected_section = index
         if index is not None:
-            self._section_curves[index].setPen(SELECTED_PEN)
-            self._section_curves[index].setZValue(5)
+            self._curves[index].setPen(SELECTED_PEN)
+            self._curves[index].setZValue(5)
 
-    def set_frame_points(self, points):
-        """Change the points to which splines are fitted of the selected frame"""
-        self._frame_points = points
-        self._update_frame_points()
+    def set_points(self, points, line_points):
+        """Change the points to show of the selected line
 
-    def update_selected(self, points):
-        """Update the selected frame after a change
-
-        :param points: Control points of the frame
+        :param points: Control points
+        :param line_points: Points to which splines are fitted
         """
         self._points = points
-        self._update_curve(self._selected)
-        self._update_end_curves()
-        self._control_points.set_points(self._project(self._selected, points))
+        self._line_points = line_points
+        self._update_points()
 
 
 class CurvatureView(pg.PlotWidget):
-    """View of the curvature along a frame
+    """View of the curvature along a line
 
-    The horizontal line is the frame, from the bottom to the top, with its control
-    points. The curve is above the line where the frame is round and below it where the
-    frame is hollow. It's scaled to the height of the view."""
+    The horizontal line is the frame, from the bottom to the top, or the waterline or
+    vertical, from stern to stem, with its control points. The curve is above the line
+    where the hull is round and below it where it's hollow. It's scaled to the height of
+    the view."""
 
     selection_changed = QtCore.Signal(object)
 
@@ -426,9 +389,9 @@ class CurvatureView(pg.PlotWidget):
         """Select a control point or, with None, no point"""
         self._control_points.select(index)
 
-    def set_frame(self, frame):
-        """Show a frame"""
-        curves, positions = get_curvature(frame)
+    def set_line(self, line):
+        """Show a line"""
+        curves, positions = get_curvature(line)
         # At a chine, the curvature is unknown, so the curve is interrupted there
         gap = [np.nan]
         distances = np.concatenate([v for curve in curves for v in (curve[0], gap)])
@@ -521,7 +484,7 @@ class Tile(QtWidgets.QPushButton):
 class PlanViews(QtWidgets.QWidget):
     """View of the lines plan with tiles above it to choose the viewing direction
 
-    When a frame is selected, there is a view of its curvature below it. A panel can be on
+    When a line is selected, there is a view of its curvature below it. A panel can be on
     each of the sides of these views."""
 
     selection_changed = QtCore.Signal(object)  # Index of the control point or None
@@ -529,8 +492,7 @@ class PlanViews(QtWidgets.QWidget):
 
     def __init__(self):
         super().__init__()
-        self._lines = None
-        self._frame = None
+        self._plan = None
         self.main_view = PlanView(AXES[0])
         self._step_buttons = StepButtons(self.main_view)
         self._step_buttons.clicked.connect(self._on_step_clicked)
@@ -570,7 +532,7 @@ class PlanViews(QtWidgets.QWidget):
         self.step_clicked.emit(step)
 
     def select_point(self, index):
-        """Select a control point of the selected frame or, with None, no point"""
+        """Select a control point of the selected line or, with None, no point"""
         self.main_view.select_point(index)
         self.curvature_view.select_point(index)
         self.main_view.setFocus()
@@ -585,69 +547,51 @@ class PlanViews(QtWidgets.QWidget):
         self._panel_layout.setDirection(PANEL_DIRECTIONS[side])
         self._panel_layout.addWidget(panel)
 
-    def set_lines(self, lines):
+    def set_lines(self, plan):
         """Show another lines plan"""
-        self._lines = lines
+        self._plan = plan
         self.splitter.set_view_visible(self.curvature_view, False)
         self._step_buttons.set_selected(None, 0)
         for view in self._views:
-            view.set_lines(lines)
+            view.set_lines(plan)
 
-    def select(self, index, points, frame_points=()):
-        """Show the points of a frame or, with None, of no frame
+    def select(self, index, points=(), line_points=()):
+        """Show the points of a line or, with None, of no line
 
-        :param index: Index of the frame
+        :param index: Index of the line in the frames, waterlines and verticals
         :param points: Control points
-        :param frame_points: Points of the frame to which splines are fitted
+        :param line_points: Points to which splines are fitted
         """
-        self.main_view.select(index, points, frame_points)
-        for tile in self.tiles:
-            tile.view.select(index, [])
-        self._step_buttons.set_selected(index, len(self._lines.frames))
+        for view in self._views:
+            view.select(index)
+        self.splitter.set_view_visible(self.curvature_view, index is not None)
         if index is None:
-            self._frame = None
-            self.splitter.set_view_visible(self.curvature_view, False)
+            self._step_buttons.set_selected(None, 0)
+            self.main_view.set_points([], [])
             return
-        self._frame = self._lines.frames[index]
-        self.curvature_view.set_frame(self._frame)
+        # Steps are to lines of the same kind
+        plan, i = self._plan, index
+        for lines in (plan.frames, plan.waterlines, plan.verticals):
+            if i < len(lines):
+                self._step_buttons.set_selected(i, len(lines))
+                break
+            i -= len(lines)
         self.curvature_view.select_point(self.main_view.selected_point)
-        self.splitter.set_view_visible(self.curvature_view, True)
+        self.update_lines([], points, line_points)
 
-    def select_section(self, index):
-        """Highlight a waterline or vertical or, with None, neither
+    def update_lines(self, indices, points, line_points):
+        """Update lines after a change
 
-        :param index: Index in the list with the waterlines and then the verticals
+        :param indices: Indices of the lines that changed
+        :param points: Control points of the selected line
+        :param line_points: Points of the selected line to which splines are fitted
         """
         for view in self._views:
-            view.select_section(index)
-        if index is not None:
-            count = len(self._lines.waterlines)
-            if index < count:
-                self._step_buttons.set_selected(index, count)
-            else:
-                count_verticals = len(self._lines.verticals)
-                self._step_buttons.set_selected(index - count, count_verticals)
-
-    def update_selected(self, points):
-        """Update the selected frame after a change"""
-        self.curvature_view.set_frame(self._frame)
-        for view in self._views:
-            view.update_selected(points if view is self.main_view else [])
-
-    def update_sections(self):
-        """Update the waterlines and verticals after a change"""
-        for view in self._views:
-            view.update_section_curves()
-
-
-def get_section_lines(lines):
-    """Get 3D points of the waterlines and verticals"""
-    result = []
-    for curves, axis, name in ((lines.waterlines, 2, "z"), (lines.verticals, 1, "y")):
-        for curve in curves:
-            points = np.array(curve.to_line())
-            result.append(np.insert(points, axis, getattr(curve, name), axis=1))
-    return result
+            view.update_lines(indices)
+        self.main_view.set_points(points, line_points)
+        line = self.main_view.selected_line
+        if line:
+            self.curvature_view.set_line(line)
 
 
 def _get_end_lines(lines):

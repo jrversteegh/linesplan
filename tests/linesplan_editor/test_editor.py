@@ -5,15 +5,16 @@ from unittest import mock
 
 import numpy as np
 
-from linesplan import BSpline, Frame
+from linesplan import BSpline, Frame, Vertical, Waterline
 from linesplan.lines import line_distance
 from linesplan_editor.__main__ import PACKAGES, main
 from linesplan_editor.control import (
     adjust_points,
     fit_splines,
     get_control_points,
-    get_point_frame,
+    get_point_line,
     move_control_point,
+    move_points,
     redistribute_points,
     set_control_points,
 )
@@ -66,27 +67,26 @@ class TestPointFrame(unittest.TestCase):
         # The keel has a double chine, so there is a section without length
         self.frame = Frame([[0, 0], *side.tolist(), [1, 2.1], [0, 2.2]], x=1)
         self.frame.chines = [1, 1, 20]
-        self.point_frame = get_point_frame(self.frame)
-        self.points = copy.deepcopy(self.point_frame.yz)
+        self.point_line = get_point_line(self.frame)
+        self.points = copy.deepcopy(self.point_line.points)
         self.frame.fit_splines()
 
-    def test_get_point_frame(self):
+    def test_get_point_line(self):
         self.assertEqual(23, len(self.points))
-        self.assertEqual([1, 20], self.point_frame.chines)
-        self.assertEqual(1, self.point_frame.x)
+        self.assertEqual([1, 20], self.point_line.chines)
         # Without other points, these are those on the splines
-        point_frame = get_point_frame(self.frame)
-        self.assertEqual(self.frame.yz, point_frame.yz)
-        self.assertEqual(self.frame.chines, point_frame.chines)
+        point_line = get_point_line(self.frame)
+        self.assertEqual(self.frame.yz, point_line.points)
+        self.assertEqual(self.frame.chines, point_line.chines)
 
     def test_fit_splines(self):
         before = copy.deepcopy(self.frame)
         move_control_point(self.frame, 4, (1.5, 0.1))
         self.assertNotEqual(before.yz, self.frame.yz)
-        fit_splines(self.frame, self.point_frame)
+        fit_splines(self.frame, self.point_line)
         self.assertEqual(get_control_points(before), get_control_points(self.frame))
         self.assertEqual(before.yz, self.frame.yz)
-        self.assertEqual(self.points, self.point_frame.yz)
+        self.assertEqual(self.points, self.point_line.points)
 
     def test_adjust_points(self):
         chine = len(self.frame.splines[0].points) + len(self.frame.splines[1].points)
@@ -94,23 +94,23 @@ class TestPointFrame(unittest.TestCase):
         move_control_point(self.frame, 5, (y + 0.1, z))
         move_control_point(self.frame, chine - 2, (2.3, 2.1))
         before = copy.deepcopy(self.frame)
-        adjust_points(self.frame, self.point_frame)
+        adjust_points(self.frame, self.point_line)
         self.assertEqual(before.yz, self.frame.yz)
-        adjusted = self.point_frame.yz
+        adjusted = self.point_line.points
         self.assertEqual(len(self.points), len(adjusted))
-        self.assertEqual([1, 20], self.point_frame.chines)
+        self.assertEqual([1, 20], self.point_line.chines)
         self.assertEqual([2.3, 2.1], adjusted[20])
         self.assertEqual([self.points[i] for i in (0, -1)], [adjusted[0], adjusted[-1]])
         # A fit to points on the splines nearly keeps the shape of the frame
-        fit_splines(self.frame, self.point_frame)
+        fit_splines(self.frame, self.point_line)
         change = line_distance(self.points, before.yz)
         self.assertLess(line_distance(before.yz, self.frame.yz), 0.1 * change)
 
     def test_redistribute_points(self):
         before = copy.deepcopy(self.frame)
-        redistribute_points(self.frame, self.point_frame)
+        redistribute_points(self.frame, self.point_line)
         self.assertEqual(before.yz, self.frame.yz)
-        points, chines = self.point_frame.yz, self.point_frame.chines
+        points, chines = self.point_line.points, self.point_line.chines
         self.assertEqual(len(self.points), len(points))
         # The keel is straight and the side turns more than the deck
         self.assertEqual(1, chines[0])
@@ -119,10 +119,75 @@ class TestPointFrame(unittest.TestCase):
             self.assertEqual(self.points[old], points[index])
         self.assertLess(line_distance(self.frame.yz, points), 0.02)
         # Again gives the same and a fit nearly keeps the shape
-        redistribute_points(self.frame, self.point_frame)
-        self.assertEqual(points, self.point_frame.yz)
-        fit_splines(self.frame, self.point_frame)
+        redistribute_points(self.frame, self.point_line)
+        self.assertEqual(points, self.point_line.points)
+        fit_splines(self.frame, self.point_line)
         self.assertLess(line_distance(before.yz, self.frame.yz), 0.02)
+
+    def test_move_points(self):
+        previous = copy.deepcopy(self.frame.splines)
+        # Not on the splines
+        self.point_line.points[10][0] += 0.05
+        before = np.array(self.point_line.points)
+        vector = np.array([0.1, 0.2])
+        for spline in self.frame.splines:
+            spline.offset(vector)
+        move_points(self.frame, self.point_line, previous)
+        np.testing.assert_allclose(self.point_line.points, before + vector)
+        # Just near the control point that moves
+        previous = copy.deepcopy(self.frame.splines)
+        move_control_point(self.frame, 3, (1.5, 0.3))
+        before = np.array(self.point_line.points)
+        move_points(self.frame, self.point_line, previous)
+        changes = np.linalg.norm(self.point_line.points - before, axis=1)
+        self.assertGreater(changes[2:8].max(), 0.05)
+        self.assertEqual(0, changes[-5:].max())
+        self.assertEqual(0, changes[:2].max())
+
+
+class TestCurve(unittest.TestCase):
+    """Waterlines and verticals have the same functions as frames"""
+
+    def setUp(self):
+        angles = np.linspace(0, np.pi, 30)
+        points = np.column_stack((3 - 3 * np.cos(angles), np.sin(angles)))
+        self.waterline = Waterline(points.tolist(), 1)
+        self.point_line = get_point_line(self.waterline)
+        self.waterline.fit_splines()
+
+    def test_move(self):
+        points = get_control_points(self.waterline)
+        move_control_point(self.waterline, 0, (0.1, 0.5))
+        self.assertEqual([0.1, 0], self.waterline.points[0])
+        move_control_point(self.waterline, 2, (1, -1))
+        self.assertEqual([1, 0], get_control_points(self.waterline)[2])
+        vertical = Vertical([[0, 1], [1, 0], [3, 1]], 1)
+        vertical.fit_splines()
+        move_control_point(vertical, 1, (1, -1))
+        self.assertEqual([1, -1], get_control_points(vertical)[1])
+        self.assertEqual(len(points), len(get_control_points(self.waterline)))
+
+    def test_fit_splines(self):
+        shape, count = self.waterline.points, len(get_control_points(self.waterline))
+        knots = self.waterline.splines[0].knots
+        points = self.point_line.points
+        move_control_point(self.waterline, 4, (3, 2))
+        fit_splines(self.waterline, self.point_line)
+        self.assertEqual(points, self.point_line.points)
+        self.assertEqual(count, len(get_control_points(self.waterline)))
+        self.assertEqual(knots, self.waterline.splines[0].knots)
+        self.assertLess(line_distance(shape, self.waterline.points), 0.02)
+
+    def test_curvature(self):
+        """Positive where the hull is round"""
+        ((_, curvature),), positions = get_curvature(self.waterline)
+        self.assertGreater(np.median(curvature), 0)
+        self.assertEqual(len(get_control_points(self.waterline)), len(positions))
+        points = [[x, (x - 2) ** 2] for x in range(5)]
+        vertical = Vertical(points, 1)
+        vertical.fit_splines()
+        ((_, curvature),), _ = get_curvature(vertical)
+        self.assertGreater(np.median(curvature), 0)
 
 
 class TestDistribution(unittest.TestCase):
