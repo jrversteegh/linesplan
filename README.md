@@ -17,7 +17,8 @@ pip install linesplan[editor]
 linesplan-editor tests/data/tally_ho.json
 ```
 
-Click a frame in the body plan to select it and drag its control points to change it.
+Click a frame in the 2D view to select it and drag its control points to change it. The
+tiles above this view choose the axis to look along.
 
 You'll need [poetry](https://python-poetry.org/docs/) to play with the python module
 and the easiest way to get started is then to inspect the demo notebook:

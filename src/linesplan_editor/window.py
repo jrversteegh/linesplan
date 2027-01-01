@@ -6,9 +6,9 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from linesplan import Skin, load_lines_plan, save_lines_plan
 
-from .body_plan import BodyPlan
 from .control import get_control_points, move_control_point, set_control_points
 from .hull_view import HullView
+from .plan_view import PlanViews
 
 FILE_FILTER = "Lines plan (*.json)"
 
@@ -46,14 +46,15 @@ class Window(QtWidgets.QMainWindow):
         self._selected = None
         self._before = None
 
-        self._body_plan = BodyPlan()
-        self._body_plan.frame_clicked.connect(self.select)
-        self._body_plan.drag_started.connect(self._on_drag_started)
-        self._body_plan.point_dragged.connect(self._on_point_dragged)
-        self._body_plan.drag_finished.connect(self._on_drag_finished)
+        self._plan_views = PlanViews()
+        main_view = self._plan_views.main_view
+        main_view.frame_clicked.connect(self.select)
+        main_view.drag_started.connect(self._on_drag_started)
+        main_view.point_dragged.connect(self._on_point_dragged)
+        main_view.drag_finished.connect(self._on_drag_finished)
         self._hull_view = HullView()
         splitter = QtWidgets.QSplitter()
-        for view in (self._body_plan, self._hull_view):
+        for view in (self._plan_views, self._hull_view):
             view.setMinimumWidth(200)
             splitter.addWidget(view)
             splitter.setStretchFactor(splitter.indexOf(view), 1)
@@ -144,7 +145,7 @@ class Window(QtWidgets.QMainWindow):
             self._skin = Skin(lines)
         except ValueError:
             self._skin = None  # Only show the frames
-        self._body_plan.set_frames(lines.frames)
+        self._plan_views.set_lines(lines)
         self._hull_view.set_frames(lines.frames, self._get_patches())
         self._update_title()
 
@@ -190,7 +191,7 @@ class Window(QtWidgets.QMainWindow):
         """Select the frame to edit"""
         self._selected = index
         frame = self._lines.frames[index]
-        self._body_plan.select(index, frame, get_control_points(frame))
+        self._plan_views.select(index, get_control_points(frame))
         self._hull_view.select(index, frame)
 
     def set_points(self, index, points):
@@ -202,7 +203,7 @@ class Window(QtWidgets.QMainWindow):
 
     def _update_views(self, row_count=ROW_COUNT):
         frame = self._lines.frames[self._selected]
-        self._body_plan.update_frame(self._selected, frame, get_control_points(frame))
+        self._plan_views.update_selected(get_control_points(frame))
         self._hull_view.update_frame(self._selected, frame)
         self._hull_view.update_surface(self._get_patches(row_count))
 
