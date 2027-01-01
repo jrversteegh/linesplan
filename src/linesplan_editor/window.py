@@ -6,6 +6,7 @@ from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from linesplan import Skin, load_lines_plan, save_lines_plan
 
+from .action_panel import SIDES, ActionPanel
 from .control import get_control_points, move_control_point, set_control_points
 from .hull_view import HullView
 from .plan_view import PlanViews
@@ -51,6 +52,9 @@ class Window(QtWidgets.QMainWindow):
 
         self._plan_views = PlanViews()
         self._plan_views.step_clicked.connect(self._on_step_clicked)
+        self._action_panel = ActionPanel(self._create_actions())
+        self._action_panel.started.connect(self._plan_views.main_view.finish_keys)
+        self._plan_views.selection_changed.connect(self._action_panel.refresh)
         main_view = self._plan_views.main_view
         main_view.frame_clicked.connect(self._on_frame_clicked)
         main_view.drag_started.connect(self._on_drag_started)
@@ -79,6 +83,16 @@ class Window(QtWidgets.QMainWindow):
         self._update_title()
         self._apply_preferences()
 
+    def _create_actions(self):
+        """Create the actions of the panel in the order in which they are shown"""
+        return []
+
+    def _set_panel_side(self, side):
+        self._panel_side = side
+        self._side_actions[side].setChecked(True)
+        self._action_panel.set_vertical(side in ("left", "right"))
+        self._plan_views.set_panel(self._action_panel, side)
+
     def _apply_preferences(self):
         preferences = load_preferences()
         size = QtCore.QSize(*map(round, preferences["window_size"]))
@@ -91,6 +105,7 @@ class Window(QtWidgets.QMainWindow):
         self._hull_view_action.setChecked(preferences["is_3d_view_visible"])
         self._hydrostatics_action.setChecked(preferences["is_hydrostatics_visible"])
         self._update_right_views()
+        self._set_panel_side(preferences["action_panel_side"])
 
     def _update_right_views(self):
         """Show the views on the right that are checked in the menu"""
@@ -116,6 +131,7 @@ class Window(QtWidgets.QMainWindow):
                     self._plan_views.splitter.proportions
                 ),
                 "right_view_heights": get_relative(self._right_splitter.proportions),
+                "action_panel_side": self._panel_side,
             }
         )
 
@@ -141,6 +157,15 @@ class Window(QtWidgets.QMainWindow):
         for action in (self._hull_view_action, self._hydrostatics_action):
             action.setCheckable(True)
             action.triggered.connect(self._update_right_views)
+        side_menu = view_menu.addMenu("&Action Panel")
+        side_group = QtGui.QActionGroup(self)
+        self._side_actions = {}
+        for side in SIDES:
+            action = side_group.addAction(f"&{side.capitalize()}")
+            action.setCheckable(True)
+            action.triggered.connect(lambda *_, side=side: self._set_panel_side(side))
+            side_menu.addAction(action)
+            self._side_actions[side] = action
 
     def _update_title(self, *_):
         has_file = self._filename is not None
@@ -212,6 +237,7 @@ class Window(QtWidgets.QMainWindow):
             self._skin = None  # Only show the frames
         self._plan_views.set_lines(lines)
         self._hull_view.set_frames(lines.frames, self._get_patches())
+        self._action_panel.refresh()
         self._update_title()
 
     def _get_patches(self, row_count=ROW_COUNT):
@@ -267,6 +293,7 @@ class Window(QtWidgets.QMainWindow):
             points = get_control_points(frame)
         self._plan_views.select(index, points, self._originals.get(index, []))
         self._hull_view.select(index, frame)
+        self._action_panel.refresh()
 
     def set_points(self, index, points):
         """Set the control points of a frame"""
@@ -280,6 +307,7 @@ class Window(QtWidgets.QMainWindow):
         self._plan_views.update_selected(get_control_points(frame))
         self._hull_view.update_frame(self._selected, frame)
         self._hull_view.update_surface(self._get_patches(row_count))
+        self._action_panel.refresh()
 
     def _on_drag_started(self):
         self._before = get_control_points(self._lines.frames[self._selected])

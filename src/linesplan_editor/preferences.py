@@ -6,6 +6,8 @@ from pathlib import Path
 
 from appdirs import user_config_dir
 
+from .action_panel import SIDES
+
 FILENAME = "editor.json"
 
 DEFAULTS = {
@@ -19,6 +21,7 @@ DEFAULTS = {
     "plan_view_heights": [0.667, 0.333],
     # Relative heights of the 3D view and the hydrostatics
     "right_view_heights": [0.667, 0.333],
+    "action_panel_side": "right",
 }
 
 
@@ -29,6 +32,8 @@ def _get_path():
 def _is_valid(value, default):
     if isinstance(default, bool):
         return isinstance(value, bool)
+    if isinstance(default, str):
+        return value in SIDES
     return (
         isinstance(value, list)
         and len(value) == len(default)

@@ -40,6 +40,14 @@ QPushButton:hover { border-color: #00798c; }
 QPushButton:disabled { color: #c0c0c0; border-color: #e0e0e0; }
 """
 
+# Directions from the views to the panel next to them
+PANEL_DIRECTIONS = {
+    "left": QtWidgets.QBoxLayout.Direction.RightToLeft,
+    "right": QtWidgets.QBoxLayout.Direction.LeftToRight,
+    "top": QtWidgets.QBoxLayout.Direction.BottomToTop,
+    "bottom": QtWidgets.QBoxLayout.Direction.TopToBottom,
+}
+
 TILE_HEIGHT = 90
 TILE_STYLE = """
 QPushButton { background: white; border: 1px solid #b0b0b0; }
@@ -463,8 +471,10 @@ class Tile(QtWidgets.QPushButton):
 class PlanViews(QtWidgets.QWidget):
     """View of the lines plan with tiles above it to choose the viewing direction
 
-    When a frame is selected, there is a view of its curvature below it."""
+    When a frame is selected, there is a view of its curvature below it. A panel can be on
+    each of the sides of these views."""
 
+    selection_changed = QtCore.Signal(object)  # Index of the control point or None
     step_clicked = QtCore.Signal(int)  # To the previous (-1) or next (1) frame
 
     def __init__(self):
@@ -475,8 +485,8 @@ class PlanViews(QtWidgets.QWidget):
         self._step_buttons = StepButtons(self.main_view)
         self._step_buttons.clicked.connect(self._on_step_clicked)
         self.curvature_view = CurvatureView()
-        self.main_view.selection_changed.connect(self.curvature_view.select_point)
-        self.curvature_view.selection_changed.connect(self._on_point_selected)
+        self.main_view.selection_changed.connect(self.select_point)
+        self.curvature_view.selection_changed.connect(self.select_point)
         self.splitter = Splitter(
             QtCore.Qt.Orientation.Vertical,
             [self.main_view, self.curvature_view],
@@ -495,7 +505,10 @@ class PlanViews(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(tile_layout)
-        layout.addWidget(self.splitter, 1)
+        self._panel_layout = QtWidgets.QBoxLayout(PANEL_DIRECTIONS["right"])
+        self._panel_layout.setSpacing(0)
+        self._panel_layout.addWidget(self.splitter, 1)
+        layout.addLayout(self._panel_layout, 1)
         self._views = [self.main_view] + [tile.view for tile in self.tiles]
 
     def _on_tile_clicked(self, axis):
@@ -506,9 +519,21 @@ class PlanViews(QtWidgets.QWidget):
         self.main_view.finish_keys()
         self.step_clicked.emit(step)
 
-    def _on_point_selected(self, index):
+    def select_point(self, index):
+        """Select a control point of the selected frame or, with None, no point"""
         self.main_view.select_point(index)
+        self.curvature_view.select_point(index)
         self.main_view.setFocus()
+        self.selection_changed.emit(index)
+
+    def set_panel(self, panel, side):
+        """Put a panel on one of the sides of the views
+
+        :param panel: Widget. The same one for all sides
+        :param side: "left", "right", "top" or "bottom"
+        """
+        self._panel_layout.setDirection(PANEL_DIRECTIONS[side])
+        self._panel_layout.addWidget(panel)
 
     def set_lines(self, lines):
         """Show another lines plan"""

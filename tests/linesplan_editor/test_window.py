@@ -12,9 +12,10 @@ for name in ("PySide6", "pyqtgraph", "OpenGL", "appdirs"):
     pytest.importorskip(name)
 
 import pyqtgraph as pg
-from pyqtgraph.Qt import QtTest, QtWidgets
+from pyqtgraph.Qt import QtCore, QtTest, QtWidgets
 
 from linesplan_editor import preferences
+from linesplan_editor.action_panel import SIDES, Action
 from linesplan_editor.window import Window
 
 scriptdir = Path(__file__).parent
@@ -29,8 +30,15 @@ class HullView(QtWidgets.QWidget):
     def select(self, *_):
         pass
 
+    def update_frame(self, *_):
+        pass
 
-class TestPreferences(unittest.TestCase):
+    def update_surface(self, *_):
+        pass
+
+
+class WindowTestCase(unittest.TestCase):
+    """Uses a temporary preferences file"""
 
     def setUp(self):
         self.app = pg.mkQApp()
@@ -53,6 +61,9 @@ class TestPreferences(unittest.TestCase):
         window.select(0)
         QtTest.QTest.qWait(50)
         return window
+
+
+class TestPreferences(WindowTestCase):
 
     @staticmethod
     def get_sizes(window):
@@ -156,6 +167,8 @@ class TestPreferences(unittest.TestCase):
             ("", {}),
             ("[1, 2]", {}),
             (json.dumps({"window_size": ["a", 1], "is_maximized": 3}), {}),
+            (json.dumps({"action_panel_side": "middle"}), {}),
+            (json.dumps({"action_panel_side": []}), {}),
             (json.dumps(sizes), {"window_size": [700, 600]}),
         ):
             with self.subTest(text=text):
@@ -167,6 +180,134 @@ class TestPreferences(unittest.TestCase):
     def test_not_writable(self):
         self.path.parent.write_text("File instead of a directory")
         self.open_window().close()
+
+
+class TestActionPanel(WindowTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.runs = []
+
+        def create_actions(window):
+            def is_point_selected():
+                return window._plan_views.main_view.selected_point is not None
+
+            return [
+                Action(
+                    "Frame",
+                    run=lambda: self.runs.append("frame"),
+                    is_available=lambda: window._selected is not None,
+                    is_enabled=lambda: window._selected > 0,
+                ),
+                Action(
+                    "Control point",
+                    run=lambda: self.runs.append(window._undo_stack.count()),
+                    is_available=is_point_selected,
+                ),
+            ]
+
+        patch = mock.patch.object(Window, "_create_actions", create_actions)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    @staticmethod
+    def get_buttons(window):
+        """Get visible buttons by text in the order of their positions"""
+        panel = window._action_panel
+        buttons = [
+            button
+            for action in panel.actions()
+            if (button := panel.widgetForAction(action)).isVisible()
+        ]
+        buttons.sort(key=lambda button: (button.y(), button.x()))
+        return {button.text(): button for button in buttons}
+
+    def get_enabled(self, window):
+        QtTest.QTest.qWait(20)
+        buttons = self.get_buttons(window)
+        return {text: button.isEnabled() for text, button in buttons.items()}
+
+    def click(self, window, text):
+        button = self.get_buttons(window)[text]
+        QtTest.QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
+
+    def test_available(self):
+        window = self.open_window()
+        main_view = window._plan_views.main_view
+        self.assertEqual({"Frame": False}, self.get_enabled(window))
+        self.click(window, "Frame")
+        self.assertEqual([], self.runs)
+        window.select(1)
+        self.assertEqual({"Frame": True}, self.get_enabled(window))
+        self.click(window, "Frame")
+        self.assertEqual(["frame"], self.runs)
+        for view in (main_view, window._plan_views.curvature_view):
+            for index, expected in (
+                (2, {"Frame": True, "Control point": True}),
+                (None, {"Frame": True}),
+            ):
+                view._control_points.select(index)
+                view._control_points.selection_changed.emit(index)
+                self.assertEqual(expected, self.get_enabled(window))
+        width = main_view.width()
+        window.select(None)
+        self.assertEqual({}, self.get_enabled(window))
+        self.assertEqual(width, main_view.width())
+        window.select(1)
+        window.open_file(scriptdir / "../data/grendel_sailer.json")
+        self.assertEqual({}, self.get_enabled(window))
+        window.close()
+
+    def test_finish_keys(self):
+        window = self.open_window()
+        window._plan_views.select_point(3)
+        QtTest.QTest.qWait(50)
+        main_view = window._plan_views.main_view
+        QtTest.QTest.keyPress(main_view, QtCore.Qt.Key.Key_Right)
+        self.assertEqual(0, window._undo_stack.count())
+        # The move ends before the action runs
+        self.click(window, "Control point")
+        self.assertEqual([1], self.runs)
+        window._undo_stack.setClean()
+        window.close()
+
+    def test_sides(self):
+        def get_side():
+            panel, views = (
+                QtCore.QRect(w.mapTo(window, QtCore.QPoint(0, 0)), w.size())
+                for w in (window._action_panel, window._plan_views.splitter)
+            )
+            return [
+                panel.right() < views.left(),
+                panel.left() > views.right(),
+                panel.bottom() < views.top(),
+                panel.top() > views.bottom(),
+            ]
+
+        window = self.open_window()
+        window.resize(790, 700)
+        QtTest.QTest.qWait(50)
+        self.assertEqual([False, True, False, False], get_side())
+        for i, side in enumerate(SIDES):
+            with self.subTest(side=side):
+                window._side_actions[side].trigger()
+                QtTest.QTest.qWait(50)
+                self.assertEqual([i == j for j in range(4)], get_side())
+                window._plan_views.select_point(2)
+                QtTest.QTest.qWait(50)
+                buttons = self.get_buttons(window)
+                self.assertEqual(["Frame", "Control point"], list(buttons))
+                # A column on the left and right and a row on the top and bottom
+                positions = {b.x() if i < 2 else b.y() for b in buttons.values()}
+                self.assertEqual(1, len(positions))
+                panel = window._action_panel.rect()
+                for button in buttons.values():
+                    self.assertTrue(panel.contains(button.geometry()))
+                window.close()
+                window = self.open_window()
+                self.assertTrue(window._side_actions[side].isChecked())
+                self.assertEqual([i == j for j in range(4)], get_side())
+        window.close()
 
 
 if __name__ == "__main__":
