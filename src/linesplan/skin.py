@@ -19,10 +19,11 @@ class Skin:
     number of chines.
 
     If the lines plan has a center line, the bottom of the surface follows it between
-    the frames. Beyond the first and last frame, the surface continues to the transom
-    and the center line, if the lines plan has these. On the center line, the lowest
-    chines end at the chines of the center line, the next at the chines of the deck line
-    and others where the deck line ends.
+    the frames. The deck does the same when the center line continues along the deck.
+    Beyond the first and last frame, the surface continues to the transom and the center
+    line, if the lines plan has these. On the center line, the lowest chines end at the
+    chines of the center line, the next at the chines of the deck line and others where
+    the deck line ends.
     """
 
     # Number of segments of the edges between two frames and beyond the frames
@@ -128,6 +129,9 @@ class Skin:
         :return: List of tuples of arrays: points and triangles, which are three indices
             of points, counterclockwise when viewed from the outside
         """
+        self._bottom, self._deck = None, None
+        if self.lines.center_line:
+            self._bottom, self._deck = self.lines.center_line.split_deck()
         frames = [_to_3d(frame) for frame in self.lines.frames]
         self._is_open = [any(points[i, Y] > 1e-6 for points in frames) for i in (0, -1)]
         frames = [
@@ -199,7 +203,7 @@ class Skin:
         edges[:, :, Y] = np.maximum(edges[:, :, Y], 0.0)
         edges[:, [0, -1], Y] = 0.0
         edges[:, :, Z] += self._get_keel_shift(edges[:, :, Z])
-        self._follow_deck_line(edges)
+        self._follow_deck(edges)
         slopes = np.tensordot(self._end_slopes, corners, axes=1)
 
         rows = self._frame_rows
@@ -211,7 +215,7 @@ class Skin:
                 self._follow_transom(edges, corners, cut_off)
             stern = np.array([s[0] for s in ends[0]] + [ends[0][-1][-1]])
             stern = self._get_end(corners[0], slopes[0], stern)
-            self._follow_deck_line(stern, -1.0)
+            self._follow_deck(stern, -1.0, corners[0])
         else:
             stern = self._follow_center_line(corners[0], slopes[0], -1.0)
             if stern is not None:
@@ -230,10 +234,9 @@ class Skin:
 
         The frames don't shift. The shift only affects edges close to the bottom.
         """
-        center_line = self.lines.center_line
-        if not center_line:
+        if not self._bottom:
             return 0.0
-        points = np.asarray(center_line.to_line())
+        points = np.asarray(self._bottom.to_line())
         # Leave out the parts beyond the frames
         xs = self._xs
         inside = (points[:, 0] > xs[0]) & (points[:, 0] < xs[-1])
@@ -312,18 +315,29 @@ class Skin:
         """Get index of the deck line in a number of edges"""
         return count - 2 if count > 2 else 1
 
-    def _follow_deck_line(self, edges, direction=0.0):
-        """Move the edge of the deck to the deck line
+    def _follow_deck(self, edges, direction=0.0, start=None):
+        """Move the edge of the deck to the deck line and its center to the center line
 
         :param edges: Edges between the frames or from there to the end of the hull.
             These are changed
         :param direction: Direction of the end of the hull: 1 for bow and -1 for stern
+        :param start: Points on the frame from where the edges go to the end of the hull
         """
-        if not self.lines.deck_line:
-            return
-        column = self._get_deck(edges.shape[1])
-        if direction == 0.0:
+        if self.lines.deck_line:
             line = np.asarray(self.lines.deck_line.to_line())
+            column = self._get_deck(edges.shape[1])
+            self._follow_line(edges, column, line, direction, start)
+        if self._deck:
+            line = np.insert(self._deck.to_line(), 1, 0.0, axis=1)[::-1]
+            self._follow_line(edges, edges.shape[1] - 1, line, direction, start)
+
+    def _follow_line(self, edges, column, line, direction, start):
+        """Move an edge to a line
+
+        :param column: Index of the edge
+        :param line: Points from stern to bow
+        """
+        if direction == 0.0:
             if np.any(np.diff(line[:, X]) < 0.0):
                 return
             for axis in (Y, Z):
@@ -331,15 +345,12 @@ class Skin:
                 is_known = (self._xs >= line[0, X]) & (self._xs <= line[-1, X])
                 edges[is_known, column, axis] = values[is_known]
             return
-        line = self._get_beyond(self.lines.deck_line, direction)
+        line = self._get_beyond(line, direction)
         if len(line) == 0:
             return
         # The end of the edge remains where it is
         end = edges[-1, column].copy()
-        x = self._frame_xs[0 if direction < 0 else -1]
-        frame = self.lines.frames[0 if direction < 0 else -1]
-        start = np.array([x, *frame.yz[frame.get_deck_index()]])
-        line = np.concatenate((start[None], line))
+        line = np.concatenate((start[column][None], line))
         line = line[: int(np.argmin(np.linalg.norm(line - end, axis=1))) + 1]
         lengths = _get_distances(line)
         ts = np.linspace(0, 1, len(edges) + 1)[1:]
@@ -349,9 +360,9 @@ class Skin:
         edges[:, column] = line + (end - line[-1]) * ts[:, None] ** 2
         edges[-1, column] = end
 
-    def _get_beyond(self, curve, direction):
-        """Get points of curve beyond the first or last frame, away from that frame"""
-        points = np.asarray(curve.to_line())[:: int(-direction)]
+    def _get_beyond(self, line, direction):
+        """Get points of line beyond the first or last frame, away from that frame"""
+        points = np.asarray(line)[:: int(-direction)]
         beyond = (points[:, 0] - self._frame_xs[0 if direction < 0 else -1]) * direction
         beyond = beyond > self.tolerance
         count = len(points) if beyond.all() else int(np.argmin(beyond))
@@ -375,10 +386,10 @@ class Skin:
         :return: Tuple of the edges and a list with the points of each section on the
             end. None when the hull already ends at the frame
         """
-        center_line, deck_line = self.lines.center_line, self.lines.deck_line
+        center_line, deck_line = self._bottom, self.lines.deck_line
         if not center_line or np.all(start[:, Y] < 1e-6):
             return None
-        points = self._get_beyond(center_line, direction)
+        points = self._get_beyond(center_line.to_line(), direction)
         if len(points) == 0:
             return None
         points = np.insert(points, 1, 0.0, axis=1)
@@ -395,7 +406,7 @@ class Skin:
         last = top
         deck_chines = self._get_chines(deck_line, direction)[::-1]
         if deck_chines:
-            deck_end = self._get_beyond(deck_line, direction)[::-1]
+            deck_end = self._get_beyond(deck_line.to_line(), direction)[::-1]
             deck_end[0] = points[-1]
             stops = [
                 int(np.argmin(np.linalg.norm(deck_end - p, axis=1)))
@@ -432,7 +443,7 @@ class Skin:
             result[:-1, i] = (
                 line + offset + tangent * t + (change - tangent) * t**2
             )[:-1]
-        self._follow_deck_line(result, direction)
+        self._follow_deck(result, direction, start)
         sections = [
             path[i : j + 1] if j >= i else path[j : i + 1][::-1]
             for i, j in zip(stops[:-1], stops[1:])

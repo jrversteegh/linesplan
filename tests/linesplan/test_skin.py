@@ -255,7 +255,8 @@ class TestEnds(ClosedMeshTest):
         """Get half width, x and z of the points on the edge of the stem face"""
         points, _ = Skin(self.lines).get_patches()[0]
         points = points[points[:, 0] > self.lines.frames[-1].x + 1e-3]
-        stem = np.array(self.lines.center_line.to_line())
+        bottom, _ = self.lines.center_line.split_deck()
+        stem = np.array(bottom.to_line())
         stem = stem[stem[:, 0] > self.lines.frames[-2].x]
         # All points are at the same position as the center line, seen from the side
         distances = np.linalg.norm(points[:, None, ::2] - stem[None], axis=2)
@@ -280,8 +281,9 @@ class TestEnds(ClosedMeshTest):
 
     def test_chine_to_center_line(self):
         center_line = self.lines.center_line
-        center_line.add_chine(len(center_line) - 3)
-        z = center_line.xz[-3][1]
+        index = center_line.chines[-1] - 2
+        center_line.add_chine(index)
+        z = center_line.xz[index][1]
         self.assertLess(self.get_stem()[:, 2].max(), z)
         self.check_closed(*Skin(self.lines).get_mesh())
 
@@ -340,7 +342,8 @@ class TestEnds(ClosedMeshTest):
             np.testing.assert_allclose(z, heights, atol=0.02)
 
     def test_keel(self):
-        x, z = np.transpose(self.lines.center_line.to_line())
+        bottom, _ = self.lines.center_line.split_deck()
+        x, z = np.transpose(bottom.to_line())
         points, _ = Skin(self.lines).get_patches()[0]
         first, last = self.lines.frames[0].x, self.lines.frames[-1].x
         is_keel = (points[:, 1] == 0) & (points[:, 0] > first) & (points[:, 0] < last)
@@ -361,6 +364,28 @@ class TestEnds(ClosedMeshTest):
             frame = self.lines.frames[i]
             z = np.interp(frame.x, keel[:, 0], keel[:, 2])
             self.assertAlmostEqual(frame.yz[0][1], z, delta=5e-3)
+
+    def test_deck_follows_center_line(self):
+        center_line = self.lines.center_line
+        # Points beyond the frames and a point between them
+        center_line.insert(center_line.chines[-1] + 1, [13.65, 3.65])
+        center_line.insert(len(center_line) - 1, [-0.2, 3.36])
+        center_line.insert(center_line.chines[-1] + 22, [7.47, 3.35])
+        self.lines.frames[10].splines[-1].points[-1][1] += 0.05
+        self.lines.frames[10].update_from_splines()
+        self.assertTrue(np.all(np.diff(np.array(center_line.xz[50:])[:, 0]) < 0))
+        skin = Skin(self.lines)
+        points, _ = skin.get_patches()[2]
+        points = points[points[:, 1] == 0]
+        points = points[np.argsort(points[:, 0])]
+        _, deck = center_line.split_deck()
+        x, z = np.transpose(deck.to_line())[:, ::-1]
+        np.testing.assert_allclose(
+            points[:, 2], np.interp(points[:, 0], x, z), atol=2e-3
+        )
+        self.assertLess(points[0, 0], -0.44)
+        self.assertGreater(points[-1, 0], 13.85)
+        self.check_closed(*skin.get_mesh())
 
     def test_wrong_transom(self):
         self.lines.transom.chines = [1]

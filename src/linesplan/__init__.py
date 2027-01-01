@@ -9,6 +9,7 @@ from .lines import (
     BSpline,
     DeckLine,
     Frame,
+    FrameTop,
     Line,
     Lines,
     Vertical,

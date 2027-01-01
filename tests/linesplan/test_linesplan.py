@@ -165,6 +165,53 @@ class TestCenterLine(unittest.TestCase):
                 json.dump(data, f)
             self.assertRaises(ValueError, load_lines_plan, filename)
 
+    def close(self):
+        """Continue the center line along the deck"""
+        center_line = self.lines.center_line
+        center_line.add_chine(len(center_line) - 1)
+        center_line.points += [FrameTop(frame) for frame in self.lines.frames[::-1]]
+        center_line.points.append([-1.0, 2.0])
+
+    def test_deck(self):
+        self.close()
+        center_line = self.lines.center_line
+        self.lines.frames[2].yz[-1][1] = 2.1
+        deck = [[3.5, 2], [3, 2], [2, 2.1], [1, 2], [0, 2], [-1, 2]]
+        self.assertEqual(deck, center_line.xz[6:])
+        self.assertEqual(3, len(center_line.get_splines()))
+        np.testing.assert_allclose(center_line.to_line()[0], center_line.to_line()[-1])
+        center_line.add_chine(8)
+        bottom, top = center_line.split_deck()
+        self.assertEqual(center_line.xz[:7], bottom.xz)
+        self.assertEqual([2], bottom.chines)
+        self.assertEqual(deck, top.xz)
+        self.assertEqual([2], top.chines)
+        self.lines.scale(2)
+        self.assertEqual([[x, 2 * z] for x, z in deck], center_line.xz[6:])
+
+    def test_no_deck(self):
+        bottom, deck = self.lines.center_line.split_deck()
+        self.assertEqual(self.lines.center_line.xz, bottom.xz)
+        self.assertIsNone(deck)
+        self.close()
+        self.lines.center_line.chines = []
+        self.assertRaises(ValueError, self.lines.center_line.split_deck)
+        vertical = Vertical([FrameTop(self.lines.frames[0])], y=1)
+        self.assertRaises(ValueError, lambda: vertical.xz)
+
+    def test_load_save_deck(self):
+        self.close()
+        filename = scriptdir / "../output/center_line_deck.json"
+        expected = self.lines.center_line.xz
+        self.lines.frames.pop(1)
+        self.lines.save(filename)
+        loaded = load_lines_plan(filename)
+        self.assertEqual(expected, loaded.center_line.xz)
+        self.assertEqual([2, 6], loaded.center_line.chines)
+        points = loaded.center_line.points
+        self.assertIs(loaded.frames[2], points[7].frame)
+        self.assertEqual([1, 2], points[9])
+
 
 class TestCrossings(unittest.TestCase):
 

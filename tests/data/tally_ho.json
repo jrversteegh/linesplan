@@ -17804,10 +17804,195 @@
       [
         13.8522,
         3.6032
+      ],
+      {
+        "frame": 44,
+        "top": true
+      },
+      {
+        "frame": 43,
+        "top": true
+      },
+      {
+        "frame": 42,
+        "top": true
+      },
+      {
+        "frame": 41,
+        "top": true
+      },
+      {
+        "frame": 40,
+        "top": true
+      },
+      {
+        "frame": 39,
+        "top": true
+      },
+      {
+        "frame": 38,
+        "top": true
+      },
+      {
+        "frame": 37,
+        "top": true
+      },
+      {
+        "frame": 36,
+        "top": true
+      },
+      {
+        "frame": 35,
+        "top": true
+      },
+      {
+        "frame": 34,
+        "top": true
+      },
+      {
+        "frame": 33,
+        "top": true
+      },
+      {
+        "frame": 32,
+        "top": true
+      },
+      {
+        "frame": 31,
+        "top": true
+      },
+      {
+        "frame": 30,
+        "top": true
+      },
+      {
+        "frame": 29,
+        "top": true
+      },
+      {
+        "frame": 28,
+        "top": true
+      },
+      {
+        "frame": 27,
+        "top": true
+      },
+      {
+        "frame": 26,
+        "top": true
+      },
+      {
+        "frame": 25,
+        "top": true
+      },
+      {
+        "frame": 24,
+        "top": true
+      },
+      {
+        "frame": 23,
+        "top": true
+      },
+      {
+        "frame": 22,
+        "top": true
+      },
+      {
+        "frame": 21,
+        "top": true
+      },
+      {
+        "frame": 20,
+        "top": true
+      },
+      {
+        "frame": 19,
+        "top": true
+      },
+      {
+        "frame": 18,
+        "top": true
+      },
+      {
+        "frame": 17,
+        "top": true
+      },
+      {
+        "frame": 16,
+        "top": true
+      },
+      {
+        "frame": 15,
+        "top": true
+      },
+      {
+        "frame": 14,
+        "top": true
+      },
+      {
+        "frame": 13,
+        "top": true
+      },
+      {
+        "frame": 12,
+        "top": true
+      },
+      {
+        "frame": 11,
+        "top": true
+      },
+      {
+        "frame": 10,
+        "top": true
+      },
+      {
+        "frame": 9,
+        "top": true
+      },
+      {
+        "frame": 8,
+        "top": true
+      },
+      {
+        "frame": 7,
+        "top": true
+      },
+      {
+        "frame": 6,
+        "top": true
+      },
+      {
+        "frame": 5,
+        "top": true
+      },
+      {
+        "frame": 4,
+        "top": true
+      },
+      {
+        "frame": 3,
+        "top": true
+      },
+      {
+        "frame": 2,
+        "top": true
+      },
+      {
+        "frame": 1,
+        "top": true
+      },
+      {
+        "frame": 0,
+        "top": true
+      },
+      [
+        -0.4414,
+        3.3287
       ]
     ],
     "chines": [
-      4
+      4,
+      50
     ]
   },
   "deck_line": {

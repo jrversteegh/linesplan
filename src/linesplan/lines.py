@@ -333,6 +333,13 @@ class Frame(Chined):
         yield self.yz[i:]
 
 
+class FrameTop:
+    """Point of a curve that stands for the last point of a frame"""
+
+    def __init__(self, frame):
+        self.frame = frame
+
+
 class Curve(Chined):
     """Lengthwise curve: base of verticals, waterlines and the deck line
 
@@ -351,11 +358,29 @@ class Curve(Chined):
     def _get_crossing(self, frame):
         raise NotImplementedError
 
+    def _get_top(self, frame):
+        raise ValueError("Only a center line can refer to the top of a frame")
+
+    def _get_coordinates(self, point):
+        if isinstance(point, Frame):
+            return self._get_crossing(point)
+        if isinstance(point, FrameTop):
+            return self._get_top(point.frame)
+        return list(point)
+
     @property
     def coordinates(self):
         """Coordinates of all points"""
-        return [
-            self._get_crossing(p) if isinstance(p, Frame) else list(p)
+        return [self._get_coordinates(p) for p in self.points]
+
+    def _scale_points(self, factors):
+        """Scale the points that don't refer to a frame"""
+        self.points = [
+            (
+                p
+                if isinstance(p, (Frame, FrameTop))
+                else [v * factor for v, factor in zip(p, factors)]
+            )
             for p in self.points
         ]
 
@@ -416,7 +441,8 @@ class Curve(Chined):
 class Vertical(Curve):
     """Vertical section of lines plan: a curve with [x, z] points at constant y
 
-    At the center line, a frame stands for the bottom of that frame."""
+    At the center line, a frame stands for the bottom of that frame and `FrameTop` for
+    its top."""
 
     def __init__(self, points=(), y=0.0):
         """Create vertical
@@ -436,15 +462,40 @@ class Vertical(Curve):
             return [frame.x, frame.yz[0][1]]
         return [frame.x, self._cross(frame, 0, self.y)]
 
+    def _get_top(self, frame):
+        if self.y != 0.0:
+            return super()._get_top(frame)
+        return [frame.x, frame.yz[-1][1]]
+
+    def split_deck(self):
+        """Split center line at the top of the stem
+
+        That is the last chine before the line refers to the top of a frame.
+
+        :return: Tuple of two center lines: one along the bottom, from stern to stem, and
+            one along the deck, from stem to stern. The latter is None when the center
+            line has no deck
+        """
+        tops = [i for i, p in enumerate(self.points) if isinstance(p, FrameTop)]
+        if not tops:
+            return self, None
+        chines = [c for c in self.chines if c < tops[0]]
+        if not chines:
+            raise ValueError("Center line has no chine at the top of the stem")
+        stem = chines[-1]
+        bottom = Vertical(self.points[: stem + 1], self.y)
+        bottom.chines = chines[:-1]
+        deck = Vertical(self.points[stem:], self.y)
+        deck.chines = [c - stem for c in self.chines if c > stem]
+        return bottom, deck
+
     def scale(self, factor):
         """Scale the vertical. Frames aren't scaled
 
         :param factor: Factor to scale y and z
         """
         self.y *= factor
-        self.points = [
-            p if isinstance(p, Frame) else [p[0], p[1] * factor] for p in self.points
-        ]
+        self._scale_points((1, factor))
 
 
 class Waterline(Curve):
@@ -472,9 +523,7 @@ class Waterline(Curve):
         :param factor: Factor to scale y and z
         """
         self.z *= factor
-        self.points = [
-            p if isinstance(p, Frame) else [p[0], p[1] * factor] for p in self.points
-        ]
+        self._scale_points((1, factor))
 
 
 class DeckLine(Curve):
@@ -497,10 +546,7 @@ class DeckLine(Curve):
 
         :param factor: Factor to scale y and z
         """
-        self.points = [
-            p if isinstance(p, Frame) else [p[0], p[1] * factor, p[2] * factor]
-            for p in self.points
-        ]
+        self._scale_points((1, factor, factor))
 
 
 def get_branch(values):
@@ -566,6 +612,8 @@ class Lines:
     the first and last frame:
      - The center line runs from the top of the stern, along the keel, to the top of the
        stem. Between the frames and their references, it can have additional points.
+       From a chine at the top of the stem, it can continue along the deck, through the
+       tops of the frames, and close at the top of the stern.
      - The transom is one side of the outline of the stern. Like a frame, it runs from
        the center line at the bottom, along the deck edge, to the center line at the
        top. It has the same sections as the first frame, but doesn't have to be in a
@@ -708,7 +756,19 @@ def _load_reference(point, frames):
     index = point["frame"]
     if index not in range(len(frames)):
         raise ValueError(f"Line refers to frame {index}, which doesn't exist")
-    return frames[index]
+    return FrameTop(frames[index]) if point.get("top") else frames[index]
+
+
+def _save_reference(point, coordinates, indices):
+    """Get reference to a frame or else the coordinates
+
+    :param indices: Index of each frame in the lines plan, by id
+    """
+    is_top = isinstance(point, FrameTop)
+    index = indices.get(id(point.frame if is_top else point))
+    if index is None:
+        return coordinates
+    return {"frame": index, "top": True} if is_top else {"frame": index}
 
 
 def save_lines_plan(lines, filename):
@@ -738,8 +798,8 @@ def save_lines_plan(lines, filename):
         if curve:
             data[name] = {
                 "points": [
-                    {"frame": indices[id(point)]} if id(point) in indices else xyz
-                    for point, xyz in zip(curve.points, curve.coordinates)
+                    _save_reference(point, coordinates, indices)
+                    for point, coordinates in zip(curve.points, curve.coordinates)
                 ],
                 "chines": curve.chines,
             }
