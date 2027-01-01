@@ -43,6 +43,7 @@ MIN_TURN = 0.01
 # Lines in the planes perpendicular to each axis
 LINE_NAMES = {"X": "frames", "Y": "verticals", "Z": "waterlines"}
 
+CHECK_BOX_COLOR = "#606060"
 CHECK_BOX_STYLE = "QCheckBox { background: transparent; margin: 6px 6px 6px 40px; }"
 
 STEP_STYLE = """
@@ -418,6 +419,25 @@ class CurvatureView(pg.PlotWidget):
         self.setYRange(low, high, padding=0.08)
 
 
+class CheckBox(QtWidgets.QCheckBox):
+    """Check box of which the boundary is visible on a white background"""
+
+    def __init__(self):
+        super().__init__()
+        self.setStyleSheet(CHECK_BOX_STYLE)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        option = QtWidgets.QStyleOptionButton()
+        self.initStyleOption(option)
+        element = QtWidgets.QStyle.SubElement.SE_CheckBoxIndicator
+        box = self.style().subElementRect(element, option, self)
+        painter = QtGui.QPainter(self)
+        painter.setPen(CHECK_BOX_COLOR)
+        painter.drawRect(box.adjusted(0, 0, -1, -1))
+        painter.end()
+
+
 class CurvaturePanel(QtWidgets.QWidget):
     """View of the curvature of the selected line or of all lines in the 2D view
 
@@ -435,8 +455,7 @@ class CurvaturePanel(QtWidgets.QWidget):
         self._stack = QtWidgets.QStackedWidget()
         self._stack.addWidget(self.line_view)
         self._stack.addWidget(self.surface_view)
-        self.check_box = QtWidgets.QCheckBox()
-        self.check_box.setStyleSheet(CHECK_BOX_STYLE)
+        self.check_box = CheckBox()
         # The 2D view keeps the focus for the arrow keys
         self.check_box.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.check_box.toggled.connect(self._on_toggled)
