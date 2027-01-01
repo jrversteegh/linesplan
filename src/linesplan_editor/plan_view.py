@@ -33,6 +33,12 @@ ARROW_KEYS = {
 # Frames that turn less than this (radians) in total, are shown as straight
 MIN_TURN = 0.01
 
+STEP_STYLE = """
+QPushButton { background: white; border: 1px solid #b0b0b0; }
+QPushButton:hover { border-color: #00798c; }
+QPushButton:disabled { color: #c0c0c0; border-color: #e0e0e0; }
+"""
+
 TILE_HEIGHT = 90
 TILE_STYLE = """
 QPushButton { background: white; border: 1px solid #b0b0b0; }
@@ -175,7 +181,7 @@ class PlanView(pg.PlotWidget):
 
     def select_point(self, index):
         """Select a control point of the selected frame or, with None, no point"""
-        self._finish_keys()
+        self.finish_keys()
         self._control_points.select(index)
 
     def _get_side(self, index):
@@ -201,7 +207,7 @@ class PlanView(pg.PlotWidget):
         self.point_dragged.emit(index, y, z)
 
     def _on_frame_clicked(self, index):
-        self._finish_keys()
+        self.finish_keys()
         self.frame_clicked.emit(index)
 
     def keyPressEvent(self, event):
@@ -241,10 +247,11 @@ class PlanView(pg.PlotWidget):
                 self.drag_finished.emit()
 
     def focusOutEvent(self, event):
-        self._finish_keys()
+        self.finish_keys()
         super().focusOutEvent(event)
 
-    def _finish_keys(self):
+    def finish_keys(self):
+        """Finish the move of a point with the arrow keys"""
         if self._pressed_keys:
             self._pressed_keys.clear()
             self._repeat_timer.stop()
@@ -379,6 +386,48 @@ class CurvatureView(pg.PlotWidget):
         self.setYRange(low, high, padding=0.08)
 
 
+class StepButtons(QtCore.QObject):
+    """Buttons in the top corners of a view to step through a list of curves
+
+    They don't know what the curves are, just which one is selected and how many there
+    are."""
+
+    clicked = QtCore.Signal(int)  # Step: -1 or 1
+
+    def __init__(self, view):
+        super().__init__(view)
+        layout = QtWidgets.QHBoxLayout(view)
+        layout.setContentsMargins(40, 8, 8, 8)  # Right of the axis
+        self.previous, self.next = [self._create(text) for text in "<>"]
+        layout.addWidget(self.previous, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        layout.addStretch()
+        layout.addWidget(self.next, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        self.previous.clicked.connect(lambda: self.clicked.emit(-1))
+        self.next.clicked.connect(lambda: self.clicked.emit(1))
+        self.set_selected(None, 0)
+
+    @staticmethod
+    def _create(text):
+        button = QtWidgets.QPushButton(text)
+        button.setFixedSize(24, 24)
+        button.setStyleSheet(STEP_STYLE)
+        # The view keeps the focus for the arrow keys
+        button.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        return button
+
+    def set_selected(self, index, count):
+        """Set which curve is selected. With None, there are no buttons
+
+        :param index: Index of the selected curve
+        :param count: Number of curves
+        """
+        for button in (self.previous, self.next):
+            button.setVisible(index is not None)
+        if index is not None:
+            self.previous.setEnabled(index > 0)
+            self.next.setEnabled(index < count - 1)
+
+
 class Tile(QtWidgets.QPushButton):
     """Button with a small view along one of the axes"""
 
@@ -409,12 +458,16 @@ class PlanViews(QtWidgets.QWidget):
 
     When a frame is selected, there is a view of its curvature below it."""
 
+    step_clicked = QtCore.Signal(int)  # To the previous (-1) or next (1) frame
+
     def __init__(self):
         super().__init__()
         self._lines = None
         self._frame = None
         self._heights = [2, 1]
         self.main_view = PlanView(AXES[0])
+        self._step_buttons = StepButtons(self.main_view)
+        self._step_buttons.clicked.connect(self._on_step_clicked)
         self.curvature_view = CurvatureView()
         self.curvature_view.hide()
         self.main_view.selection_changed.connect(self.curvature_view.select_point)
@@ -459,6 +512,10 @@ class PlanViews(QtWidgets.QWidget):
         self.main_view.set_axis(axis)
         self.main_view.setFocus()  # For the arrow keys
 
+    def _on_step_clicked(self, step):
+        self.main_view.finish_keys()
+        self.step_clicked.emit(step)
+
     def _on_point_selected(self, index):
         self.main_view.select_point(index)
         self.main_view.setFocus()
@@ -467,6 +524,7 @@ class PlanViews(QtWidgets.QWidget):
         """Show another lines plan"""
         self._lines = lines
         self._hide_curvature()
+        self._step_buttons.set_selected(None, 0)
         for view in self._views:
             view.set_lines(lines)
 
@@ -480,6 +538,7 @@ class PlanViews(QtWidgets.QWidget):
         self.main_view.select(index, points, originals)
         for tile in self.tiles:
             tile.view.select(index, [])
+        self._step_buttons.set_selected(index, len(self._lines.frames))
         if index is None:
             self._frame = None
             self._hide_curvature()

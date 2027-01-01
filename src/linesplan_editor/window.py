@@ -49,6 +49,7 @@ class Window(QtWidgets.QMainWindow):
         self._before = None
 
         self._plan_views = PlanViews()
+        self._plan_views.step_clicked.connect(self._on_step_clicked)
         main_view = self._plan_views.main_view
         main_view.frame_clicked.connect(self._on_frame_clicked)
         main_view.drag_started.connect(self._on_drag_started)
@@ -220,6 +221,9 @@ class Window(QtWidgets.QMainWindow):
 
     def _on_frame_clicked(self, index):
         self.select(None if index == self._selected else index)
+
+    def _on_step_clicked(self, step):
+        self.select(self._selected + step)
 
     def select(self, index):
         """Select the frame to edit or, with None, no frame"""

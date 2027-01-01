@@ -176,6 +176,50 @@ class TestPlanViews(unittest.TestCase):
         self.assertFalse(self.views.curvature_view.isHidden())
         self.assertEqual(sizes, self.views._splitter.sizes())
 
+    def test_step_buttons(self):
+        buttons = self.views._step_buttons
+        both = (buttons.previous, buttons.next)
+        steps = []
+
+        def on_step(step):
+            steps.append(step)
+            self.select(self.lines.frames.index(self.frame) + step)
+
+        def press(button):
+            QtTest.QTest.mouseClick(button, LEFT)
+
+        self.views.step_clicked.connect(on_step)
+        # The last frame is selected
+        self.assertEqual([True, False], [b.isEnabled() for b in both])
+        press(buttons.next)
+        self.assertEqual([], steps)
+        # Ends a move with the keys before the other frame is selected
+        self.click(2, 1)
+        QtTest.QTest.keyPress(self.view, KEYS.Key_Up)
+        press(buttons.previous)
+        self.assertEqual(["start", "finish"], self.events)
+        self.assertEqual([-1], steps)
+        self.assertIsNone(self.get_selected())
+        self.assertEqual([True, True], [b.isEnabled() for b in both])
+        press(buttons.previous)
+        press(buttons.previous)
+        self.assertEqual([False, True], [b.isEnabled() for b in both])
+        press(buttons.next)
+        self.assertEqual([-1, -1, -1, 1], steps)
+        # In the top corners, also after a change of the size
+        self.views.resize(500, 600)
+        QtTest.QTest.qWait(50)
+        self.assertLess(buttons.previous.geometry().right(), 80)
+        self.assertGreater(buttons.next.geometry().left(), self.view.width() - 50)
+        for button in both:
+            self.assertLess(button.geometry().bottom(), 50)
+        self.views.select(None, [])
+        self.assertEqual([True, True], [b.isHidden() for b in both])
+        self.select(1)
+        self.assertEqual([False, False], [b.isHidden() for b in both])
+        self.views.set_lines(self.lines)
+        self.assertEqual([True, True], [b.isHidden() for b in both])
+
     def test_original_points(self):
         def get_dots():
             data = self.view._original_points.data
