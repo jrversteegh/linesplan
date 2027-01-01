@@ -62,7 +62,8 @@ class Window(QtWidgets.QMainWindow):
         # Frames that were changed since their splines were fitted
         self._changed = set()
         self._skin = None
-        self._selected = None
+        self._selected = None  # Index of a frame
+        self._selected_section = None  # Index in the waterlines and verticals
         self._before = None
 
         self._plan_views = PlanViews()
@@ -72,6 +73,7 @@ class Window(QtWidgets.QMainWindow):
         self._plan_views.selection_changed.connect(self._action_panel.refresh)
         main_view = self._plan_views.main_view
         main_view.frame_clicked.connect(self._on_frame_clicked)
+        main_view.section_clicked.connect(self._on_section_clicked)
         main_view.drag_started.connect(self._on_drag_started)
         main_view.point_dragged.connect(self._on_point_dragged)
         main_view.drag_finished.connect(self._on_drag_finished)
@@ -105,6 +107,9 @@ class Window(QtWidgets.QMainWindow):
         def is_available():
             return self._selected is not None
 
+        def is_line_selected():
+            return self._selected is not None or self._selected_section is not None
+
         def is_enabled():
             return self._lines.frames[self._selected] in self._changed
 
@@ -113,7 +118,7 @@ class Window(QtWidgets.QMainWindow):
                 "Add",
                 "Add a frame, waterline or vertical",
                 self._add,
-                lambda: self._selected is None,
+                lambda: not is_line_selected(),
             ),
             Action(
                 "Spline",
@@ -128,6 +133,9 @@ class Window(QtWidgets.QMainWindow):
                 self._adjust_points,
                 is_available,
                 is_enabled,
+            ),
+            Action(
+                "Delete", "Remove the selected line", self._delete, is_line_selected
             ),
         ]
 
@@ -212,17 +220,13 @@ class Window(QtWidgets.QMainWindow):
             self._side_actions[side] = action
 
     def _update_title(self, *_):
-        has_lines = bool(self._get_objects())
+        lines = self._lines
+        has_lines = bool(lines.frames + lines.waterlines + lines.verticals)
         self._save_action.setEnabled(has_lines)
         self._save_as_action.setEnabled(has_lines)
         name = self._filename.name if self._filename else "New"
-        name = f"{name}[*] - " if has_lines else ""
-        self.setWindowTitle(f"{name}Linesplan editor")
+        self.setWindowTitle(f"{name}[*] - Linesplan editor")
         self.setWindowModified(not self._undo_stack.isClean())
-
-    def _get_objects(self):
-        lines = self._lines
-        return lines.frames + lines.waterlines + lines.verticals
 
     def _show_error(self, message):
         QtWidgets.QMessageBox.critical(self, "Linesplan editor", message)
@@ -289,6 +293,7 @@ class Window(QtWidgets.QMainWindow):
         except ValueError:
             self._skin = None  # Only show the frames
         self._selected = None
+        self._selected_section = None
         self._plan_views.set_lines(lines)
         sections = get_section_lines(lines)
         self._hull_view.set_frames(lines.frames, self._get_patches(), sections, is_new)
@@ -339,19 +344,39 @@ class Window(QtWidgets.QMainWindow):
     def _on_frame_clicked(self, index):
         self.select(None if index == self._selected else index)
 
+    def _on_section_clicked(self, index):
+        self.select_section(None if index == self._selected_section else index)
+
     def _on_step_clicked(self, step):
-        self.select(self._selected + step)
+        if self._selected is not None:
+            self.select(self._selected + step)
+        else:
+            self.select_section(self._selected_section + step)
 
     def select(self, index):
-        """Select the frame to edit or, with None, no frame"""
+        """Select the frame to edit or, with None, no line"""
         self._selected = index
+        self._selected_section = None
         frame, points, frame_points = None, [], []
         if index is not None:
             frame = self._lines.frames[index]
             points = get_control_points(frame)
             frame_points = self._point_frames[index].yz
         self._plan_views.select(index, points, frame_points)
+        self._plan_views.select_section(None)
         self._hull_view.select(index, frame)
+        self._hull_view.select_section(None)
+        self._action_panel.refresh()
+
+    def select_section(self, index):
+        """Select a waterline or vertical or, with None, no line
+
+        :param index: Index in the list with the waterlines and then the verticals
+        """
+        self.select(None)
+        self._selected_section = index
+        self._plan_views.select_section(index)
+        self._hull_view.select_section(index)
         self._action_panel.refresh()
 
     def _get_state(self):
@@ -446,17 +471,32 @@ class Window(QtWidgets.QMainWindow):
         except ValueError as e:
             self._show_error(f"Can't add this:\n{e}")
             return
+        self._push_contents(before)
+
+    def _delete(self):
+        """Remove the selected frame, waterline or vertical"""
+        lines, before = self._lines, self._get_contents()
+        index = self._selected_section
+        if self._selected is not None:
+            lines.remove_frame(lines.frames[self._selected])
+            self._point_frames.pop(self._selected)
+        elif index < len(lines.waterlines):
+            lines.waterlines.pop(index)
+        else:
+            lines.verticals.pop(index - len(lines.waterlines))
+        self._push_contents(before)
+
+    def _push_contents(self, before):
+        """Make the change of the objects in the lines plan one that can be undone"""
         command = EditCommand(self._set_contents, before, self._get_contents())
         self._undo_stack.push(command)
 
     def _get_contents(self):
         """Get which objects are in the lines plan. Doesn't copy the objects"""
         lines = self._lines
-        curves = [
-            (curve, curve.points[:], curve.chines[:])
-            for curve in (lines.center_line, lines.deck_line)
-            if curve
-        ]
+        curves = [curve for curve in (lines.center_line, lines.deck_line) if curve]
+        curves += lines.waterlines + lines.verticals
+        curves = [(curve, curve.points[:], curve.chines[:]) for curve in curves]
         objects = (self._point_frames, lines.frames, lines.waterlines, lines.verticals)
         return [items[:] for items in objects], curves
 

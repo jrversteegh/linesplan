@@ -235,6 +235,28 @@ class TestCenterLine(unittest.TestCase):
         self.assertIs(frame, center_line.points[3])
         self.assertEqual(count + 1, len(center_line))  # Just the top
 
+    def test_remove_frame(self):
+        self.close()
+        center_line, frames = self.lines.center_line, self.lines.frames
+        f1, f2, f3, f4 = frames
+        self.lines.deck_line = DeckLine(frames)
+        self.lines.add_waterline(Waterline([[-1, 1], f2, [4, 0]], 1))
+        xz = center_line.xz
+        center_line.add_chine(4)
+        self.lines.remove_frame(f3)
+        self.assertEqual([f1, f2, f4], frames)
+        # Remains at the chine
+        self.assertEqual([2, 4, 6], center_line.chines)
+        self.assertEqual([2, 0], center_line.points[4])
+        self.assertEqual(xz[:8] + xz[9:], center_line.xz)
+        self.assertEqual([f1, f2, f4], self.lines.deck_line.points)
+        self.lines.remove_frame(f2)
+        self.assertEqual([2, 3, 5], center_line.chines)
+        self.assertEqual([[-1, 1], [4, 0]], self.lines.waterlines[0].points)
+        # Remains at the ends
+        self.lines.remove_frame(f1)
+        self.assertEqual([[0, 1, 2], f4], self.lines.deck_line.points)
+
     def test_add_frame_without_references(self):
         points = [[-1, 2], [0, 1], [3, 1], [3.5, 2]]
         self.lines.center_line = Vertical(points)

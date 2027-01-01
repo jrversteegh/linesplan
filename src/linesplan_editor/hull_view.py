@@ -28,7 +28,9 @@ class HullView(gl.GLViewWidget):
         self.setBackgroundColor("w")
         self._mesh = None
         self._lines = []
+        self._sections = []
         self._selected = None
+        self._selected_section = None
         self._limits = None  # Lowest and highest point that the camera shows
 
     def set_frames(self, frames, patches, sections=(), is_new=True):
@@ -41,6 +43,7 @@ class HullView(gl.GLViewWidget):
         """
         self.clear()
         self._selected = None
+        self._selected_section = None
         self._lines = [
             gl.GLLinePlotItem(antialias=True, glOptions="translucent") for _ in frames
         ]
@@ -54,12 +57,14 @@ class HullView(gl.GLViewWidget):
             self.addItem(line)
             self.update_frame(i, frame)
         lines = [line * [1, side, 1] for line in sections for side in (1, -1)]
-        for line in lines:
-            self.addItem(
-                gl.GLLinePlotItem(
-                    pos=line, color=FRAME_COLOR, antialias=True, glOptions="translucent"
-                )
+        self._sections = [
+            gl.GLLinePlotItem(
+                pos=line, color=FRAME_COLOR, antialias=True, glOptions="translucent"
             )
+            for line in lines
+        ]
+        for item in self._sections:
+            self.addItem(item)
         self.update_surface(patches)
         lines += [_get_frame_line(frame) for frame in frames]
         if not lines:
@@ -89,6 +94,14 @@ class HullView(gl.GLViewWidget):
             self._lines[previous].setData(color=FRAME_COLOR, width=1)
         if index is not None:
             self.update_frame(index, frame)
+
+    def select_section(self, index):
+        """Highlight a waterline or vertical or, with None, neither"""
+        previous, self._selected_section = self._selected_section, index
+        for i, color, width in ((previous, FRAME_COLOR, 1), (index, SELECTED_COLOR, 3)):
+            if i is not None:
+                for item in self._sections[2 * i : 2 * i + 2]:  # Both sides
+                    item.setData(color=color, width=width)
 
     def update_frame(self, index, frame):
         """Update the line of a frame after a change"""

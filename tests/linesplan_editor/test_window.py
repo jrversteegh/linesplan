@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -30,6 +31,9 @@ class HullView(QtWidgets.QWidget):
         pass
 
     def select(self, *_):
+        pass
+
+    def select_section(self, *_):
         pass
 
     def update_frame(self, *_):
@@ -354,7 +358,7 @@ class TestActions(WindowTestCase):
         return enabled.pop()
 
     def test_availability(self):
-        self.assertEqual(["Spline", "Adjust"], self.get_visible())
+        self.assertEqual(["Spline", "Adjust", "Delete"], self.get_visible())
         self.assertFalse(self.is_enabled())
         self.move()
         self.assertTrue(self.is_enabled())
@@ -489,6 +493,97 @@ class TestAdd(WindowTestCase):
         self.assertEqual([46, 1, 0], self.get_counts())
         self.assertIs(frame, window._lines.frames[20])
         self.assertEqual(line, frame.yz)
+
+    def test_select_section(self):
+        window = self.window
+        window.resize(790, 790)
+        window.open_file(scriptdir / "../data/grendel_sailer.json")
+        for axis, offset in (("Z", 0.4), ("Z", 0.8), ("Y", 0.2), ("Y", 0.9)):
+            window.add(axis, offset, 10)
+        plan_views = window._plan_views
+        view = plan_views.main_view
+        buttons = plan_views._step_buttons
+
+        def click(x, y):
+            QtTest.QTest.qWait(50)
+            point = view.getViewBox().mapViewToScene(QtCore.QPointF(x, y))
+            pixel = view.mapFromScene(point)
+            left = QtCore.Qt.MouseButton.LeftButton
+            QtTest.QTest.mouseClick(view.viewport(), left, pos=pixel)
+
+        lines = window._lines
+        for axis, curve, index, steps in (
+            ("Z", lines.waterlines[0], 0, (False, True)),
+            ("Z", lines.waterlines[1], 1, (True, False)),
+            ("Y", lines.verticals[0], 2, (False, True)),
+        ):
+            with self.subTest(index=index):
+                plan_views.tiles["XYZ".index(axis)].click()
+                # Between two frames
+                x = (lines.frames[8].x + lines.frames[9].x) / 2
+                y = np.interp(x, *np.transpose(curve.to_line()))
+                click(x, y)
+                self.assertEqual(index, window._selected_section)
+                self.assertEqual(index, view._selected_section)
+                self.assertIsNone(window._selected)
+                enabled = (buttons.previous.isEnabled(), buttons.next.isEnabled())
+                self.assertEqual(steps, enabled)
+                self.assertTrue(buttons.next.isVisible())
+                click(x, y)
+                self.assertIsNone(window._selected_section)
+                self.assertFalse(buttons.next.isVisible())
+        window.select_section(2)
+        buttons.next.click()
+        self.assertEqual(3, window._selected_section)
+        window.select(5)
+        self.assertIsNone(window._selected_section)
+        self.assertIsNone(view._selected_section)
+        window.select_section(0)
+        self.assertIsNone(window._selected)
+        self.assertEqual(0, len(view._frame_points))
+
+    def test_delete(self):
+        window = self.window
+        window.open_file(scriptdir / "../data/tally_ho.json")
+        window.add("Z", 1.5, 10)
+        window.add("Y", 0.5, 10)
+        lines = window._lines
+        frame, points = lines.frames[20], lines.center_line.points[:]
+        actions = {a.text(): a for a in window._action_panel.actions()}
+        self.assertFalse(actions["Delete"].isVisible())
+        for select, index, expected in (
+            (window.select, 20, [44, 1, 1]),
+            (window.select_section, 1, [44, 1, 0]),
+            (window.select_section, 0, [44, 0, 0]),
+        ):
+            select(index)
+            self.assertTrue(actions["Delete"].isVisible())
+            self.assertFalse(actions["Add"].isVisible())
+            actions["Delete"].trigger()
+            self.assertEqual(expected, self.get_counts())
+            self.assertFalse(actions["Delete"].isVisible())
+            self.assertTrue(actions["Add"].isVisible())
+        self.assertNotIn(frame, lines.frames)
+        self.assertEqual(len(points) - 2, len(lines.center_line))
+        self.assertIsNotNone(window._skin)
+        for _ in range(3):
+            window._undo_stack.undo()
+        self.assertEqual([45, 1, 1], self.get_counts())
+        self.assertIs(frame, lines.frames[20])
+        self.assertEqual(points, lines.center_line.points)
+
+    def test_delete_all(self):
+        window = self.window
+        window.add("X", 1, 5)
+        window.add("Z", 1, 5)
+        window.select(0)
+        window._delete()
+        window.select_section(0)
+        window._delete()
+        self.assertEqual([0, 0, 0], self.get_counts())
+        self.assertFalse(window._save_action.isEnabled())
+        window._undo_stack.undo()
+        self.assertEqual([0, 1, 0], self.get_counts())
 
     def test_impossible(self):
         window = self.window

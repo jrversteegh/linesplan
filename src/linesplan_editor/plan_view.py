@@ -149,9 +149,11 @@ class PlanView(pg.PlotWidget):
 
     The view along the X axis is the body plan, with the aft frames on the left and the
     forward frames on the right. The other views also show the lines at the ends of the
-    hull. All views show the waterlines and verticals."""
+    hull. All views show the sections: the waterlines and verticals. These can be clicked
+    in the view in which they are curved."""
 
     frame_clicked = QtCore.Signal(int)
+    section_clicked = QtCore.Signal(int)  # Index in the waterlines and verticals
     drag_started = QtCore.Signal()
     point_dragged = QtCore.Signal(int, float, float)
     drag_finished = QtCore.Signal()
@@ -165,8 +167,9 @@ class PlanView(pg.PlotWidget):
         self._lines = None
         self._curves = []
         self._end_curves = []
-        self._section_curves = []  # Waterlines and verticals
+        self._section_curves = []
         self._selected = None
+        self._selected_section = None
         self._points = []
         self._frame_points = []
         self._pressed_keys = set()
@@ -226,6 +229,10 @@ class PlanView(pg.PlotWidget):
     def _on_frame_clicked(self, index):
         self.finish_keys()
         self.frame_clicked.emit(index)
+
+    def _on_section_clicked(self, index):
+        self.finish_keys()
+        self.section_clicked.emit(index)
 
     def keyPressEvent(self, event):
         """Move the selected point with an arrow key
@@ -288,6 +295,7 @@ class PlanView(pg.PlotWidget):
             self.removeItem(curve)
         self._lines = lines
         self._selected = None
+        self._selected_section = None
         self._points = []
         self._frame_points = []
         self._control_points.select(None)
@@ -301,6 +309,8 @@ class PlanView(pg.PlotWidget):
         self._section_curves = [
             pg.PlotCurveItem(pen=FRAME_PEN, connect="finite") for _ in range(count)
         ]
+        for i, curve in enumerate(self._section_curves):
+            curve.sigClicked.connect(lambda *_, i=i: self._on_section_clicked(i))
         for curve in self._end_curves + self._section_curves:
             self.addItem(curve)
         self._update()
@@ -334,6 +344,8 @@ class PlanView(pg.PlotWidget):
 
     def _update_section_curves(self):
         count = len(self._lines.waterlines)
+        for i, curve in enumerate(self._section_curves):
+            curve.setClickable(self._axis == ("Z" if i < count else "Y"))
         for i, line in enumerate(get_section_lines(self._lines)):
             if self._axis == "X":
                 # On both sides, like the frames. Waterlines cross the center line
@@ -363,6 +375,16 @@ class PlanView(pg.PlotWidget):
         self._curves[index].setPen(SELECTED_PEN)
         self._curves[index].setZValue(5)
         self.update_selected(points)
+
+    def select_section(self, index):
+        """Highlight a waterline or vertical or, with None, neither"""
+        if self._selected_section is not None:
+            self._section_curves[self._selected_section].setPen(FRAME_PEN)
+            self._section_curves[self._selected_section].setZValue(0)
+        self._selected_section = index
+        if index is not None:
+            self._section_curves[index].setPen(SELECTED_PEN)
+            self._section_curves[index].setZValue(5)
 
     def set_frame_points(self, points):
         """Change the points to which splines are fitted of the selected frame"""
@@ -502,7 +524,7 @@ class PlanViews(QtWidgets.QWidget):
     each of the sides of these views."""
 
     selection_changed = QtCore.Signal(object)  # Index of the control point or None
-    step_clicked = QtCore.Signal(int)  # To the previous (-1) or next (1) frame
+    step_clicked = QtCore.Signal(int)  # To the previous (-1) or next (1) line
 
     def __init__(self):
         super().__init__()
@@ -589,6 +611,21 @@ class PlanViews(QtWidgets.QWidget):
         self.curvature_view.set_frame(self._frame)
         self.curvature_view.select_point(self.main_view.selected_point)
         self.splitter.set_view_visible(self.curvature_view, True)
+
+    def select_section(self, index):
+        """Highlight a waterline or vertical or, with None, neither
+
+        :param index: Index in the list with the waterlines and then the verticals
+        """
+        for view in self._views:
+            view.select_section(index)
+        if index is not None:
+            count = len(self._lines.waterlines)
+            if index < count:
+                self._step_buttons.set_selected(index, count)
+            else:
+                count_verticals = len(self._lines.verticals)
+                self._step_buttons.set_selected(index - count, count_verticals)
 
     def update_selected(self, points):
         """Update the selected frame after a change"""

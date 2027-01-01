@@ -685,6 +685,24 @@ class Lines:
         if self.deck_line:
             _add_reference(self.deck_line, frame, before, after, 0, None)
 
+    def remove_frame(self, frame):
+        """Remove a frame and the references to it
+
+        A reference at a chine or an end of a curve becomes a point with coordinates.
+        """
+        curves = [curve for curve in (self.center_line, self.deck_line) if curve]
+        for curve in curves + self.waterlines + self.verticals:
+            for i in reversed(range(len(curve))):
+                point = curve.points[i]
+                if point is not frame:
+                    if not isinstance(point, FrameTop) or point.frame is not frame:
+                        continue
+                if i in (0, len(curve) - 1, *curve.chines):
+                    curve.points[i] = curve.coordinates[i]
+                else:
+                    curve.delete(i)
+        self.frames.remove(frame)
+
     def add_waterline(self, waterline):
         """Add a waterline in order of height
 
