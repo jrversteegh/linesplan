@@ -839,6 +839,26 @@ class TestAdd(WindowTestCase):
         window.open_file(filename)
         self.assertEqual(before, self.get_shapes())
 
+    def test_surface(self):
+        """The surface follows a waterline, also when no frame changes"""
+        window = self.window
+        for x in (0, 10):
+            window.add("X", x, 10)
+        window.add("Z", 0.5, 10)
+        waterline = window._lines.waterlines[0]
+        window.select(2)
+        with mock.patch.object(window._hull_view, "update_surface") as update:
+            self.drag(2, (0, 0.4))
+            self.assertEqual(4, update.call_count)
+            for call in update.call_args_list:
+                self.assertTrue(call.args[0])
+        y = float(np.interp(5, *np.transpose(waterline.points)))
+        self.assertGreater(y, 0.6)
+        surface = window._skin.get_waterline(0.5)
+        self.assertAlmostEqual(
+            y, float(np.interp(5, *np.transpose(surface.points))), delta=5e-3
+        )
+
     def test_new_frame_follows_waterline(self):
         """A new frame gets the shape that waterlines have between the other frames"""
         window = self.window

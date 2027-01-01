@@ -5,6 +5,7 @@ from scipy import interpolate
 from scipy.spatial import cKDTree
 
 from .lines import Frame, Vertical, Waterline, get_branch
+from .offsets import Offsets
 from .triangulation import triangulate
 
 X, Y, Z = range(3)
@@ -17,6 +18,9 @@ class Skin:
     steep, and on verticals, where it is flat. These curves cross the frames and end at
     the edges of the hull. Chines are edges as well, so all frames need to have the same
     number of chines.
+
+    Between the frames, the surface follows the waterlines and verticals of the lines plan
+    that have splines.
 
     If the lines plan has a center line, the bottom of the surface follows it between
     the frames. The deck does the same when the center line continues along the deck.
@@ -35,6 +39,9 @@ class Skin:
 
     # The surface follows waterlines, unless it is flatter than this (sine of the angle)
     min_steepness = 0.42
+
+    # Number of rows over which offsets of chines disappear at the ends of the hull
+    rows_end = 8
 
     def __init__(self, lines, row_distance=None):
         """Create skin
@@ -182,9 +189,8 @@ class Skin:
 
     def _cut_side(self, axis, level):
         sections, _ = self._get_patches()
-        has_deck = self._is_open[1] or self.lines.frames[0].chines
-        last = len(self.lines.frames[0].chines) + sum(self._is_open)
-        patches = [p for i, p in sections.items() if i != last or not has_deck]
+        count = self._get_side_count()
+        patches = [patch for i, patch in sections.items() if i < count]
         cut = _cut(patches, axis, level)
         if len(cut) < 2:
             raise ValueError(f"Surface doesn't reach {'xyz'[axis]}={level}")
@@ -210,6 +216,25 @@ class Skin:
             heights.min() + 0.5 * self.row_distance, heights.max(), self.row_distance
         )
 
+        curves = self.lines.waterlines + self.lines.verticals
+        curves = [curve for curve in curves if curve.splines]
+        # Curves of the surface and lines around each of the sections that isn't straight
+        guides, outlines = {}, {}
+        for i in range(len(frames[0])):
+            lines = [frame[i] for frame in frames]
+            if self._is_straight(lines) and not (curves and i < self._get_side_count()):
+                continue
+            rows = frame_rows
+            if rows[0] > 0:
+                lines, rows = [ends[0][i], *lines], [0, *rows]
+            if rows[-1] < len(edges) - 1:
+                lines, rows = [*lines, ends[1][i]], [*rows, len(edges) - 1]
+            is_frame = [row in frame_rows for row in rows]
+            outlines[i] = lines
+            guides[i] = self._get_guides(edges[:, [i, i + 1]], lines, rows, is_frame)
+        if curves:
+            self._follow_curves(curves, edges, ends, guides, outlines)
+
         sides = [self._sample(edges[:, i]) for i in range(edges.shape[1])]
         samples = [[self._sample(line) for line in end] for end in ends]
         sections, flat_ends = {}, []
@@ -219,24 +244,28 @@ class Skin:
             )
             if len(boundary) < 3:
                 continue
-            lines = [frame[i] for frame in frames]
-            pair = edges[:, [i, i + 1]]
-            if all(len(line) == 2 for line in lines):
-                sections[i] = self._get_straight_patch(boundary, pair)
+            if i in guides:
+                direction = _get_direction(outlines[i])
+                sections[i] = self._get_patch(boundary, guides[i], direction)
             else:
-                rows = frame_rows
-                if rows[0] > 0:
-                    lines, rows = [ends[0][i], *lines], [0, *rows]
-                if rows[-1] < len(edges) - 1:
-                    lines, rows = [*lines, ends[1][i]], [*rows, len(edges) - 1]
-                is_frame = [row in frame_rows for row in rows]
-                sections[i] = self._get_patch(boundary, pair, lines, rows, is_frame)
+                pair = edges[:, [i, i + 1]]
+                sections[i] = self._get_straight_patch(boundary, pair)
         for end, lines, direction in zip(ends, samples, (-1, 1)):
             outline = _join(*end)
             y, z = outline[:, Y], outline[:, Z]
             if abs(np.sum(y * np.roll(z, -1) - z * np.roll(y, -1))) > 1e-6:
                 flat_ends.append(self._get_flat_end(outline, _join(*lines), direction))
         return sections, flat_ends
+
+    def _get_side_count(self):
+        """Get number of sections without the deck"""
+        chines = self.lines.frames[0].chines
+        has_deck = self._is_open[1] or chines
+        return len(chines) + 1 + sum(self._is_open) - (1 if has_deck else 0)
+
+    @staticmethod
+    def _is_straight(lines):
+        return all(len(line) == 2 for line in lines)
 
     def _split(self, points, chines):
         """Split points into sections. Adds a flat bottom and deck when there is none"""
@@ -543,17 +572,15 @@ class Skin:
                 result += np.linspace(result[-1], stop, count + 1)[1:].tolist()
         return np.column_stack([np.interp(result, distances, c) for c in line.T])
 
-    def _get_patch(self, boundary, edges, lines, rows, is_frame):
-        """Get points and triangles of a section of the surface
+    def _get_guides(self, edges, lines, rows, is_frame):
+        """Get the waterlines and verticals that the surface follows in a section
 
-        :param boundary: Points around the section, counterclockwise when viewed from
-            the inside of the hull
         :param edges: Points on the first and last edge of the section
         :param lines: Points of the section on the frames and the ends of the hull
         :param rows: Row in the edges of each of these
         :param is_frame: Whether each of these is a frame
         """
-        points = []
+        guides = []
         for axis, other, limits in (
             (Z, Y, (self.min_steepness, 2.0)),
             (Y, Z, (-1.0, self.min_steepness)),
@@ -576,21 +603,114 @@ class Skin:
                         level,
                         guide[:, 1],
                     )
-                    line = self._divide(line)
-                    steepness = np.interp(
-                        line[:, X],
-                        crossings.x[run[0] : run[1] + 1, i],
-                        crossings.steepness[run[0] : run[1] + 1, i],
+                    rows_used = slice(run[0], run[1] + 1)
+                    steepness = (
+                        crossings.x[rows_used, i],
+                        crossings.steepness[rows_used, i],
                     )
-                    is_used = (steepness >= limits[0]) & (steepness < limits[1])
-                    points.append((axis, line[is_used]))
-        waterlines = [line for axis, line in points if axis == Z]
-        verticals = [line for axis, line in points if axis == Y]
-        inside = self._keep_distance(_stack(waterlines), boundary, True)
-        others = self._keep_distance(_stack(verticals), boundary, True)
+                    guides.append(_Guide(axis, line, steepness, limits))
+        return guides
+
+    def _follow_curves(self, curves, edges, ends, guides, outlines):
+        """Move the chines and guides, so the surface follows waterlines and verticals
+
+        :param curves: Waterlines and verticals
+        :param edges: Edges of the sections. These are changed
+        :param ends: Points of each section on both ends of the hull
+        :param guides: Guides in each of the sections. These are changed and removed when
+            the section remains straight
+        :param outlines: Lines around each of the sections. Gets those with an offset
+        """
+        offsets = Offsets(curves, self._frame_xs)
+        xs = offsets.xs
+        count = self._get_side_count()
+
+        # Points in the plane of each offset and the order of these from the bottom up
+        points, order, owners = [], [], []
+        for i in range(count + 1):
+            points.append(_get_points_at(xs, edges[:, i]))
+            order.append(np.full(len(xs), 2.0 * i))
+            owners.append(i)
+            if i == count:
+                break
+            inside = [_get_points_at(xs, end[i]) for end in ends]
+            owners += [None] * len(inside)
+            for guide in guides.get(i, ()):
+                inside.append(_get_points_at(xs, guide.line))
+                inside[-1][~guide.is_used(xs)] = np.nan
+                owners.append(guide)
+            forward = np.zeros((len(inside), len(xs)))
+            if i in outlines:
+                forward = np.array(inside) @ _get_direction(outlines[i])
+                forward -= np.nanmin(forward)
+                forward /= np.nanmax(forward) + 1.0
+            points += inside
+            order += list(2.0 * i + 1.0 + forward)
+        points = np.stack(points, axis=1)
+        is_corner = np.array([isinstance(owner, int) for owner in owners])
+        moved = offsets.get(points, np.stack(order, axis=1), is_corner)
+
+        last = len(edges) - 1
+        rows = np.arange(len(edges))
+        fade = np.ones(len(edges))
+        if self._frame_xs[0] != edges[0, 0, X]:
+            fade = np.minimum(fade, rows / self.rows_end)
+        if self._frame_xs[-1] != edges[-1, 0, X]:
+            fade = np.minimum(fade, (last - rows) / self.rows_end)
+        for column, owner in enumerate(owners):
+            offset = moved[:, column]
+            exists = ~np.isnan(offset[:, 0])
+            if owner is None or not np.any(offset[exists]):
+                continue
+            if isinstance(owner, _Guide):
+                owner.move(xs[exists], offset[exists])
+            elif 0 < owner < count:
+                edge = edges[:, owner]
+                edge[:, Y:] += (
+                    _interpolate(edge[:, X], xs[exists], offset[exists]) * fade[:, None]
+                )
+        points, order = points + moved, np.stack(order, axis=1)
+        starts = np.flatnonzero(is_corner)
+        for i, (start, stop) in enumerate(zip(starts[:-1], starts[1:])):
+            if i in guides and self._is_straight(outlines[i]):
+                across = points[:, stop] - points[:, start]
+                across /= np.maximum(np.linalg.norm(across, axis=1), 1e-9)[:, None]
+                steps = points[:, start:stop] - points[:, start, None]
+                distances = (
+                    steps[:, :, 0] * across[:, 1:] - steps[:, :, 1] * across[:, :1]
+                )
+                if np.nanmax(np.abs(distances), initial=0.0) < 0.02 * self.row_distance:
+                    del guides[i], outlines[i]
+
+        # The direction in which all lines go forward may be another one now
+        sizes = np.nanmax(np.abs(moved), axis=(1, 2), initial=0.0)
+        rows = np.flatnonzero(sizes > 0.1 * self.row_distance)
+        rows = rows[:: len(rows) // 50 + 1]
+        for i, (start, stop) in enumerate(zip(starts[:-1], starts[1:] + 1)):
+            for row in rows if i in outlines else ():
+                line = points[row, start:stop][np.argsort(order[row, start:stop])]
+                line = line[~np.isnan(line[:, 0])]
+                if len(line) > 1:
+                    line = np.insert(line, 0, xs[row], axis=1)
+                    outlines[i] = [*outlines[i], line]
+
+    def _get_patch(self, boundary, guides, direction):
+        """Get points and triangles of a section of the surface
+
+        :param boundary: Points around the section, counterclockwise when viewed from
+            the inside of the hull
+        :param guides: Curves that the surface follows
+        :param direction: Direction in the plane of the frames, in which the section goes
+            forward
+        """
+        lines = {Z: [], Y: []}
+        for guide in guides:
+            line = self._divide(guide.line)
+            lines[guide.axis].append(line[guide.is_used(line[:, X])])
+        inside = self._keep_distance(_stack(lines[Z]), boundary, True)
+        others = self._keep_distance(_stack(lines[Y]), boundary, True)
         inside = np.concatenate((inside, self._keep_distance(others, inside)))
 
-        direction = _get_direction(lines)
         vertices = np.concatenate((boundary, inside))
         flat = np.column_stack((vertices[:, X], vertices[:, Y:] @ direction))
         triangles = triangulate(flat[: len(boundary)], flat[len(boundary) :])
@@ -787,6 +907,41 @@ class Skin:
         return points[self._has_distance(points, others, is_polygon)]
 
 
+class _Guide:
+    """Curve that the surface follows: a waterline or vertical through the frames"""
+
+    def __init__(self, axis, line, steepness, limits):
+        """Create guide
+
+        :param axis: Axis perpendicular to the curve
+        :param line: Points on the curve (3D), in order of x position
+        :param steepness: Tuple with x positions and the steepness of the surface there
+        :param limits: The surface only follows the curve where the steepness is between
+            these
+        """
+        self.axis, self.line = axis, line
+        self._steepness, self._limits = steepness, limits
+
+    def is_used(self, xs):
+        """Get whether the surface follows the curve at x positions"""
+        steepness = np.interp(xs, *self._steepness)
+        return (steepness >= self._limits[0]) & (steepness < self._limits[1])
+
+    def move(self, xs, offsets):
+        """Move the curve
+
+        :param xs: X positions of the offsets
+        :param offsets: Offsets in the directions of y and z
+        """
+        line = self.line
+        inside = xs[(xs > line[0, X]) & (xs < line[-1, X])]
+        line = np.concatenate((line, _interpolate(inside, line[:, X], line)))
+        line = line[np.argsort(line[:, X], kind="stable")]
+        line[:, Y:] += _interpolate(line[:, X], xs, offsets)
+        line[:, Y] = np.maximum(line[:, Y], 0.0)
+        self.line = line
+
+
 class _Crossings:
     """Crossings of lines around the hull with waterlines or verticals"""
 
@@ -935,6 +1090,19 @@ def _project(points, line):
     index = np.argmin(distances, axis=1)
     rows = np.arange(len(points))
     return distances[rows, index], index + ts[rows, index]
+
+
+def _interpolate(xs, positions, values):
+    return np.column_stack([np.interp(xs, positions, c) for c in values.T])
+
+
+def _get_points_at(xs, line):
+    """Get y and z of a line at x positions. These are NaN beyond the line"""
+    line = line if line[0, X] <= line[-1, X] else line[::-1]
+    positions = np.maximum.accumulate(line[:, X])
+    result = _interpolate(xs, positions, line[:, Y:])
+    result[(xs < positions[0]) | (xs > positions[-1])] = np.nan
+    return result
 
 
 def _get_distances(line):

@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from linesplan import BSpline, Frame, Lines, Skin, load_lines_plan
+from linesplan import BSpline, Frame, Lines, Skin, Vertical, Waterline, load_lines_plan
 from linesplan.lines import get_hull_volume, line_distance
 from linesplan.triangulation import triangulate
 
@@ -457,3 +457,158 @@ class TestEnds(ClosedMeshTest):
             self.assertEqual(
                 getattr(original, name).chines, getattr(loaded, name).chines
             )
+
+
+class TestFollowCurves(unittest.TestCase):
+    """Waterlines and verticals with another shape than the frames between these"""
+
+    ROUND = [[0, 0], [0.5, 0.05], [1, 0.3], [1.2, 0.6], [1.3, 1]]
+    HARD = [[0, 0], [1, 0.3], [1.3, 1], [0, 1.05]]
+
+    def create(self, points, chines=()):
+        """Create a hull of frames with a distance of 2"""
+        lines = Lines()
+        for x in range(5):
+            width = 1 - 0.1 * (x - 2) ** 2
+            frame = Frame([[y * width, z] for y, z in points], x=2 * x)
+            frame.chines = list(chines)
+            frame.fit_splines()
+            lines.add_frame(frame)
+        return lines
+
+    def add_bulge(self, lines, curve, axis):
+        """Add curve with a bulge at x = 3, between two frames"""
+        points = np.array(curve.points)
+        points[:, 1] += 0.1 * axis * np.exp(-(((points[:, 0] - 3) / 0.4) ** 2))
+        curve.points = points[::3].tolist()
+        curve.chines = []
+        curve.fit_splines(1e-4)
+        add = lines.add_waterline if axis > 0 else lines.add_vertical
+        add(curve)
+
+    def check_follows(self, lines, curve, delta=4e-3):
+        """Check the surface in the plane of a curve"""
+        skin = Skin(lines, 0.05)
+        if isinstance(curve, Waterline):
+            actual = skin.get_waterline(curve.z)
+        else:
+            actual = skin.get_vertical(curve.y)
+        xs = np.linspace(0.2, 7.8, 77)
+        values = [
+            np.interp(xs, *np.transpose(line.to_line())) for line in (curve, actual)
+        ]
+        np.testing.assert_allclose(*values, atol=delta)
+        return skin
+
+    def check_closed(self, skin, lines):
+        vertices, faces = skin.get_mesh()
+        self.assertGreater(get_volume(vertices, faces), 0)
+        # Goes through the frames
+        without = Lines()
+        without.frames = lines.frames
+        without = Skin(without, skin.row_distance)
+        for frame in lines.frames[1:-1]:
+            s1, s2 = (s.get_frame(frame.x + 1e-6).yz for s in (without, skin))
+            self.assertLess(line_distance(s1, s2), 1e-3)
+
+    def test_waterline(self):
+        for points, chines in ((self.ROUND, []), (self.HARD, [1, 2])):
+            with self.subTest(chines=chines):
+                lines = self.create(points, chines)
+                before = Skin(lines, 0.05).get_waterline(0.6)
+                waterline = Skin(lines, 0.05).get_waterline(0.6)
+                self.add_bulge(lines, waterline, 1)
+                skin = self.check_follows(lines, waterline)
+                self.check_closed(skin, lines)
+                # Only between the two frames and less at another height
+                y1, y2 = (
+                    np.interp([1, 3, 5], *np.transpose(line.points))
+                    for line in (before, skin.get_waterline(0.6))
+                )
+                np.testing.assert_allclose([0, 0.1, 0], y2 - y1, atol=4e-3)
+                y1, y2 = (
+                    np.interp(3, *np.transpose(skin.get_waterline(0.8).points))
+                    for skin in (Skin(self.create(points, chines), 0.05), skin)
+                )
+                self.assertTrue(0.01 < y2 - y1 < 0.08)
+                # A new frame has the same shape
+                frame = skin.get_frame(3)
+                side = frame.yz[: frame.chines[-1] + 1] if chines else frame.yz
+                y = np.interp(0.6, *np.transpose(side)[::-1])
+                self.assertAlmostEqual(
+                    np.interp(3, *np.transpose(waterline.points)), y, delta=5e-3
+                )
+
+    def test_vertical(self):
+        lines = self.create(self.ROUND)
+        vertical = Skin(lines, 0.05).get_vertical(0.4)
+        self.add_bulge(lines, vertical, -1)
+        self.check_closed(self.check_follows(lines, vertical), lines)
+
+    def test_both(self):
+        """A waterline and vertical that move in the same direction"""
+        lines = self.create(self.ROUND)
+        skin = Skin(lines, 0.05)
+        curves = skin.get_waterline(0.6), skin.get_vertical(0.4)
+        for curve, axis in zip(curves, (1, -1)):
+            self.add_bulge(lines, curve, axis)
+        for curve in curves:
+            self.check_closed(self.check_follows(lines, curve), lines)
+
+    def test_no_change(self):
+        """Curves that don't matter"""
+        lines = self.create(self.ROUND)
+        expected = np.array(Skin(lines, 0.1).get_mesh()[0])
+        above, without = Waterline([[0, 1], [8, 1]], 3), Waterline(
+            [[0, 1], [8, 2]], 0.5
+        )
+        beyond = Waterline([[20, 1], [30, 1]], 0.5)
+        wide = Vertical([[0, 0.5], [8, 0.5]], 5)
+        for curve in (above, beyond, wide):
+            curve.fit_splines()
+        lines.waterlines, lines.verticals = [above, without, beyond], [wide]
+        np.testing.assert_allclose(Skin(lines, 0.1).get_mesh()[0], expected)
+        # Partly outside the hull
+        for y in (1.1, 1.25, 1.35, 2):
+            vertical = Vertical([[0, 0.5], [8, 0.5]], y)
+            vertical.fit_splines()
+            lines.verticals = [vertical]
+            points = np.array(Skin(lines, 0.05).get_mesh()[0])
+            self.assertLess(np.abs(points[:, 1]).max(), 1.31)
+            self.assertLess(points[:, 2].max(), 1.01)
+        lines.verticals = [wide]
+        # Or are on the surface already
+        waterline = Skin(lines, 0.05).get_waterline(0.6)
+        waterline.fit_splines(1e-5)
+        lines.waterlines = [waterline]
+        for (p1, _), (p2, _) in zip(
+            Skin(self.create(self.ROUND), 0.1).get_patches(),
+            Skin(lines, 0.1).get_patches(),
+        ):
+            self.assertEqual(p1.shape, p2.shape)
+            np.testing.assert_allclose(p1, p2, atol=1e-3)
+
+    def test_bow(self):
+        """Between the last frame and the stem"""
+        lines = load_lines_plan(scriptdir / "../data/tally_ho.json")
+        lines.fit_splines()
+        skin = Skin(lines)
+        waterline = skin.get_waterline(3.0)
+        points = np.array(waterline.points)
+        bow = (points[:, 0] - lines.frames[-1].x) / (points[-1, 0] - lines.frames[-1].x)
+        points[:, 1] += np.where(bow > 0, 0.05 * np.sin(np.pi * bow) ** 2, 0)
+        curve = Waterline(points[::2].tolist() + points[-1:].tolist(), 3.0)
+        curve.points = [
+            p for i, p in enumerate(curve.points) if p != curve.points[i - 1]
+        ]
+        curve.fit_splines(1e-5)
+        lines.add_waterline(curve)
+        x = lines.frames[-1].x + 0.5 * (points[-1, 0] - lines.frames[-1].x)
+        before, wanted, after = (
+            np.interp(x, *np.transpose(line.points))
+            for line in (waterline, curve, Skin(lines).get_waterline(3.0))
+        )
+        self.assertGreater(wanted - before, 0.04)
+        self.assertAlmostEqual(wanted, after, delta=3e-3)
+        vertices, faces = Skin(lines).get_mesh()
+        self.assertGreater(get_volume(vertices, faces), 0)

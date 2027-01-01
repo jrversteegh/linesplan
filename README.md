@@ -28,8 +28,7 @@ line where the hull is round and below it where the hull is hollow.
 Each line has its own splines. After a change of a line, the editor moves the control
 points of the lines that it crosses as little as needed, and then those of the lines
 that these cross, so they all keep crossing each other. The center line stays the same.
-The surface only follows the frames. Where a waterline or vertical has a shape between
-two frames that these don't have, add a frame there.
+The surface follows the frames and, between these, the waterlines and verticals.
 
 Small black dots show the points of the line to which its splines were fitted. The panel
 next to the 2D view has two actions for a line that was changed: "Spline" fits the

@@ -493,7 +493,7 @@ class Window(QtWidgets.QMainWindow):
         indices = [lines.index(line) for line in changed]
         self._plan_views.update_lines(indices, *self._get_points())
         self._hull_view.update_lines(indices)
-        if any(isinstance(line, Frame) for line in changed):
+        if changed:
             self._hull_view.update_surface(self._get_patches(row_count))
         self._action_panel.refresh()
 
