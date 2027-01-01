@@ -1,7 +1,10 @@
 import copy
+import sys
 import unittest
+from unittest import mock
 
 from linesplan import BSpline, Frame
+from linesplan_editor.__main__ import PACKAGES, main
 from linesplan_editor.control import (
     get_control_points,
     move_control_point,
@@ -44,3 +47,16 @@ class TestControl(unittest.TestCase):
         self.assertEqual([0, -0.1], self.frame.yz[0])
         move_control_point(self.frame, 3, (-1, 1))
         self.assertEqual([0, 1], get_control_points(self.frame)[3])
+
+
+class TestMain(unittest.TestCase):
+
+    def test_missing_packages(self):
+        for name in PACKAGES:
+            # None makes the import fail. The other packages don't have to be there
+            modules = {**dict.fromkeys(PACKAGES, mock.Mock()), name: None}
+            with self.subTest(name=name), mock.patch.dict(sys.modules, modules):
+                with self.assertRaises(SystemExit) as context:
+                    main()
+                self.assertIn(name, str(context.exception))
+                self.assertIn("linesplan[editor]", str(context.exception))
