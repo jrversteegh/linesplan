@@ -7,12 +7,14 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 pg = pytest.importorskip("pyqtgraph")
+pytest.importorskip("OpenGL")
 
 from pyqtgraph.Qt import QtCore, QtTest
 
 from linesplan import BSpline, Frame, Gunwale, Lines, Vertical, Waterline
 from linesplan_editor.control import get_control_points, move_control_point
-from linesplan_editor.curvature import get_curvature
+from linesplan_editor.curvature import POINT_COUNT, get_curvature
+from linesplan_editor.curvature_surface import get_surface
 from linesplan_editor.plan_view import PlanViews
 
 LEFT = QtCore.Qt.MouseButton.LeftButton
@@ -406,6 +408,79 @@ class TestPlanViews(unittest.TestCase):
         self.click(2, 1)
         self.views.set_lines(self.lines)
         self.check_no_curvature()
+
+    def test_curvature_of_all_lines(self):
+        self.lines.add_waterline(Waterline([[0, 1], [1, 1.5], [3, 2]], 1.5))
+        self.lines.waterlines[0].fit_splines()
+        self.views.set_lines(self.lines)
+        panel = self.views.curvature_panel
+        surface = panel.surface_view
+        self.assertTrue(panel.line_view.isVisible())
+        self.assertEqual("All frames", panel.check_box.text())
+        QtTest.QTest.mouseClick(panel.check_box, LEFT, pos=QtCore.QPoint(50, 14))
+        self.assertTrue(surface.isVisible())
+        self.assertFalse(panel.line_view.isVisible())
+        self.assertEqual(self.lines.frames, list(surface._points))
+        self.assertTrue(surface._mesh.visible())
+        self.assertFalse(surface._selected_curve.visible())
+        self.select(3)
+        self.assertTrue(surface._selected_curve.visible())
+        before = {line: points.copy() for line, points in surface._points.items()}
+        self.on_dragged(2, 2, 0.5)
+        for line, points in surface._points.items():
+            is_same = np.array_equal(before[line], points)
+            self.assertEqual(line is not self.frame, is_same)
+        # Another axis has other lines
+        for index, name, lines in (
+            (1, "verticals", []),
+            (2, "waterlines", self.lines.waterlines),
+        ):
+            self.views.tiles[index].click()
+            self.assertEqual(f"All {name}", panel.check_box.text())
+            self.assertEqual(lines, list(surface._points))
+            self.assertFalse(surface._mesh.visible())
+            self.assertEqual(bool(lines), surface._curves.visible())
+        # The camera only moves for another axis or lines plan
+        self.views.tiles[0].click()
+        surface.setCameraPosition(distance=3)
+        self.views.set_lines(self.lines)
+        self.assertEqual(3, surface.opts["distance"])
+        panel.check_box.click()
+        self.assertTrue(panel.line_view.isVisible())
+        other = Lines()
+        other.frames = self.lines.frames[:3]
+        self.views.set_lines(other)
+        panel.check_box.click()
+        self.assertNotEqual(3, surface.opts["distance"])
+
+    def test_curvature_surface(self):
+        def get_points(x, curvatures):
+            result = np.zeros((len(curvatures), POINT_COUNT, 3))
+            result[..., 0] = x
+            result[..., 1] = np.arange(result[..., 1].size).reshape(result.shape[:2])
+            result[..., 2] = np.reshape(curvatures, (-1, 1))
+            return result
+
+        full = 2 * (POINT_COUNT - 1)
+        for curvatures, count in (
+            ([], 0),
+            ([[1]], 0),
+            ([[1, 0], [1, -2]], 2 * full),
+            # No surface where there is no hull
+            ([[1, 0], [np.nan, 0]], full),
+            ([[np.nan], [np.nan]], 0),
+            # The whole lines are connected
+            ([[1, 0], [1], [1]], 2 * full),
+        ):
+            with self.subTest(curvatures=curvatures):
+                points = [get_points(*item) for item in enumerate(curvatures)]
+                vertices, faces, values = get_surface(points)
+                self.assertEqual(count, len(faces))
+                self.assertEqual(len(vertices), len(values))
+                self.assertTrue(np.all(np.isfinite(vertices[faces])))
+                if count:
+                    self.assertEqual(1, np.nanmax(np.abs(values)))
+                    self.assertEqual(1, np.ptp(vertices[faces][..., 0], axis=1).min())
 
     def test_straight_frame(self):
         self.frame.splines = [BSpline([[0, 0], [0.3, 0.7], [0.6, 1.4], [0.9, 2.1]])]

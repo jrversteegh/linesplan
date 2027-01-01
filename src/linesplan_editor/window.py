@@ -219,7 +219,7 @@ class Window(QtWidgets.QMainWindow):
             is_any_visible |= action.isChecked()
         self._splitter.set_view_visible(self._right_splitter, is_any_visible)
         self._plan_views.splitter.set_view_visible(
-            self._plan_views.curvature_view, self._curvature_action.isChecked()
+            self._plan_views.curvature_panel, self._curvature_action.isChecked()
         )
 
     def _save_preferences(self):

@@ -24,7 +24,9 @@ or the line deselects it. The "<" and ">" buttons or page down and page up selec
 previous and next line of the same kind. The tiles above this view choose the axis to
 look along. The view below it shows the curvature along the selected line: above the
 line where the hull is round and below it where the hull is hollow. The view menu shows
-or hides it.
+or hides it. Its checkbox "All frames" shows the curvature of all frames as a surface
+along the hull. Looking along the other axes, these are the verticals or the waterlines.
+The highest peaks, 1% of the points, are cut off.
 
 Each line has its own splines. After a change of a line, the editor moves the control
 points of the lines that it crosses as little as needed, and then those of the lines

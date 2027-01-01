@@ -18,7 +18,7 @@ from linesplan_editor.control import (
     redistribute_points,
     set_control_points,
 )
-from linesplan_editor.curvature import get_curvature
+from linesplan_editor.curvature import get_curvature, get_curvature_points
 from linesplan_editor.distribution import distribute_by_curvature, divide_count
 
 
@@ -265,6 +265,37 @@ class TestCurvature(unittest.TestCase):
         ((_, curvature),), positions = get_curvature(frame)
         self.assertTrue(np.all(np.isnan(curvature)))
         self.assertEqual([0] * 4, positions.tolist())
+        self.assertTrue(np.all(get_curvature_points(frame)[..., 2] == 0))
+
+    def test_corner(self):
+        # Two straight parts in one spline
+        points = [[0, 0], [1, 0], [2, 0], [2, 1], [2, 2]]
+        frame = Frame(x=0)
+        frame.splines = [BSpline(points, 2, [0, 0, 0, 0.5, 0.5, 1, 1, 1])]
+        ((_, curvature),), _ = get_curvature(frame)
+        np.testing.assert_allclose(curvature, 0, atol=1e-9)
+
+    def test_points(self):
+        frame = Frame(x=7)
+        frame.splines = [
+            BSpline([[0, 0], [1, 1], [0, 2]]),
+            BSpline([[0, 2], [0, 4]]),
+            BSpline([[0, 4], [1, 4]]),
+        ]
+        frame.update_from_splines()
+        bulb, gap, bow = get_curvature_points(frame)
+        self.assertTrue(np.all(bulb[:, 0] == 7))
+        self.assertTrue(np.all(bulb[:, 2] > 0))
+        # There is no hull between two points on the center line
+        self.assertTrue(np.all(np.isnan(gap[:, 2])))
+        self.assertTrue(np.all(bow[:, 2] == 0))
+        self.assertAlmostEqual(3, bow[-1, 1] - gap[0, 1])
+        for cls in (Waterline, Vertical):
+            line = cls([[-2, 1], [3, 1]], 0.5)
+            line.fit_splines()
+            (points,) = get_curvature_points(line)
+            expected = [[-2, 0.5, 0], [3, 0.5, 0]]
+            np.testing.assert_allclose(points[[0, -1]], expected, atol=1e-9)
 
 
 class TestMain(unittest.TestCase):

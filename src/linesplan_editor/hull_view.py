@@ -106,7 +106,8 @@ class HullView(gl.GLViewWidget):
             for side in (1.0, -1.0):
                 vertices.append(points * [1.0, side, 1.0])
                 faces.append(triangles + count)
-                colors.append(_get_colors(vertices[-1], triangles))
+                shades = get_shades(vertices[-1], triangles).reshape(-1, 1)
+                colors.append(np.insert(shades * HULL_COLOR, 3, 1.0, axis=1))
                 count += len(points)
         self._mesh.setMeshData(
             vertexes=np.concatenate(vertices),
@@ -128,8 +129,8 @@ def _get_segments(line):
     return segments[~np.repeat(is_gap, 2)]
 
 
-def _get_colors(points, triangles):
-    """Get colors of points, shaded by the direction of the surface"""
+def get_shades(points, triangles):
+    """Get the brightness of points from the direction of the surface"""
     a, b, c = points[triangles].transpose(1, 0, 2)
     normals = np.cross(b - a, c - a)
     normals = np.column_stack(
@@ -142,7 +143,4 @@ def _get_colors(points, triangles):
     )
     lengths = np.linalg.norm(normals, axis=1)
     lengths[lengths == 0.0] = 1.0
-    light = np.abs(normals @ LIGHT) / lengths
-    colors = np.ones((len(points), 4))
-    colors[:, :3] = (0.45 + 0.55 * light).reshape(-1, 1) * HULL_COLOR
-    return colors
+    return 0.45 + 0.55 * np.abs(normals @ LIGHT) / lengths

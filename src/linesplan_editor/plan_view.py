@@ -8,6 +8,7 @@ from linesplan import Frame, Vertical, Waterline
 from linesplan.network import PLANES, get_network_lines, to_3d
 
 from .curvature import get_curvature
+from .curvature_surface import CurvatureSurface
 from .splitter import Splitter
 
 AXES = ("X", "Y", "Z")
@@ -38,6 +39,11 @@ ARROW_KEYS = {
 
 # Lines that turn less than this (radians) in total, are shown as straight
 MIN_TURN = 0.01
+
+# Lines in the planes perpendicular to each axis
+LINE_NAMES = {"X": "frames", "Y": "verticals", "Z": "waterlines"}
+
+CHECK_BOX_STYLE = "QCheckBox { background: transparent; margin: 6px 6px 6px 40px; }"
 
 STEP_STYLE = """
 QPushButton { background: white; border: 1px solid #b0b0b0; }
@@ -412,6 +418,81 @@ class CurvatureView(pg.PlotWidget):
         self.setYRange(low, high, padding=0.08)
 
 
+class CurvaturePanel(QtWidgets.QWidget):
+    """View of the curvature of the selected line or of all lines in the 2D view
+
+    All lines are the frames, verticals or waterlines: those in the planes perpendicular
+    to the axis of the 2D view."""
+
+    def __init__(self):
+        super().__init__()
+        self.line_view = CurvatureView()
+        self.surface_view = CurvatureSurface()
+        self._plan = None
+        self._axis = None
+        self._selected = None
+        self._shown = None  # Plan and axis that the camera of the 3D view looks at
+        self._stack = QtWidgets.QStackedWidget()
+        self._stack.addWidget(self.line_view)
+        self._stack.addWidget(self.surface_view)
+        self.check_box = QtWidgets.QCheckBox()
+        self.check_box.setStyleSheet(CHECK_BOX_STYLE)
+        # The 2D view keeps the focus for the arrow keys
+        self.check_box.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.check_box.toggled.connect(self._on_toggled)
+        layout = QtWidgets.QGridLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._stack, 0, 0)
+        flags = QtCore.Qt.AlignmentFlag
+        layout.addWidget(self.check_box, 0, 0, flags.AlignTop | flags.AlignLeft)
+        self.set_axis(AXES[0])
+
+    def _on_toggled(self, is_checked):
+        self._stack.setCurrentIndex(int(is_checked))
+        self._show_surface()
+
+    def _show_surface(self):
+        """Show the lines in the 3D view, if that's visible"""
+        if not self._plan or not self.check_box.isChecked():
+            return
+        lines = getattr(self._plan, LINE_NAMES[self._axis])
+        self.surface_view.set_lines(lines, self._selected)
+        shown = self._plan, self._axis
+        if lines and shown != self._shown:
+            self._shown = shown
+            self.surface_view.look_at_lines()
+
+    def set_axis(self, axis):
+        """Set the axis of the 2D view"""
+        if axis == self._axis:
+            return
+        self._axis = axis
+        self.check_box.setText(f"All {LINE_NAMES[axis]}")
+        self._show_surface()
+
+    def set_lines(self, plan):
+        """Show another lines plan, without a selected line"""
+        self._plan = plan
+        self._selected = None
+        self.line_view.select_point(None)
+        self.line_view.set_line(None)
+        self._show_surface()
+
+    def select(self, line):
+        """Show a line or, with None, no line"""
+        self._selected = line
+        self.line_view.set_line(line)
+        if self.check_box.isChecked():
+            self.surface_view.select(line)
+
+    def update_lines(self, lines):
+        """Update lines after a change"""
+        if self._selected in lines:
+            self.line_view.set_line(self._selected)
+        if self.check_box.isChecked():
+            self.surface_view.update_lines(lines)
+
+
 class StepButtons(QtCore.QObject):
     """Buttons in the top corners of a view to step through a list of curves
 
@@ -488,8 +569,8 @@ class Tile(QtWidgets.QPushButton):
 class PlanViews(QtWidgets.QWidget):
     """View of the lines plan with tiles above it to choose the viewing direction
 
-    Below it is a view of the curvature of the selected line. A panel can be on each of
-    the sides of these views."""
+    Below it is a view of the curvature of the selected line or of all lines. A panel
+    can be on each of the sides of these views."""
 
     selection_changed = QtCore.Signal(object)  # Index of the control point or None
     step_clicked = QtCore.Signal(int)  # To the previous (-1) or next (1) line
@@ -500,12 +581,13 @@ class PlanViews(QtWidgets.QWidget):
         self.main_view = PlanView(AXES[0])
         self._step_buttons = StepButtons(self.main_view)
         self._step_buttons.clicked.connect(self._on_step_clicked)
-        self.curvature_view = CurvatureView()
+        self.curvature_panel = CurvaturePanel()
+        self.curvature_view = self.curvature_panel.line_view
         self.main_view.selection_changed.connect(self.select_point)
         self.curvature_view.selection_changed.connect(self.select_point)
         self.splitter = Splitter(
             QtCore.Qt.Orientation.Vertical,
-            [self.main_view, self.curvature_view],
+            [self.main_view, self.curvature_panel],
             proportions=[2, 1],
             minimum=80,
         )
@@ -528,6 +610,7 @@ class PlanViews(QtWidgets.QWidget):
 
     def _on_tile_clicked(self, axis):
         self.main_view.set_axis(axis)
+        self.curvature_panel.set_axis(axis)
         self.main_view.setFocus()  # For the arrow keys
 
     def _on_step_clicked(self, step):
@@ -556,8 +639,7 @@ class PlanViews(QtWidgets.QWidget):
         self._step_buttons.set_selected(None, 0)
         for view in self._views:
             view.set_lines(plan)
-        self.curvature_view.select_point(None)
-        self.curvature_view.set_line(None)
+        self.curvature_panel.set_lines(plan)
 
     def select(self, index, points=(), line_points=()):
         """Show the points of a line or, with None, of no line
@@ -569,10 +651,10 @@ class PlanViews(QtWidgets.QWidget):
         for view in self._views:
             view.select(index)
         self.curvature_view.select_point(self.main_view.selected_point)
+        self.curvature_panel.select(self.main_view.selected_line)
         if index is None:
             self._step_buttons.set_selected(None, 0)
             self.main_view.set_points([], [])
-            self.curvature_view.set_line(None)
             return
         # Steps are to lines of the same kind
         plan, i = self._plan, index
@@ -593,9 +675,8 @@ class PlanViews(QtWidgets.QWidget):
         for view in self._views:
             view.update_lines(indices)
         self.main_view.set_points(points, line_points)
-        line = self.main_view.selected_line
-        if line:
-            self.curvature_view.set_line(line)
+        lines = get_network_lines(self._plan)
+        self.curvature_panel.update_lines([lines[i] for i in indices])
 
 
 def _get_end_lines(lines):

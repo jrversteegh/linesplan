@@ -3,10 +3,13 @@
 import numpy as np
 from scipy import interpolate
 
-from linesplan import Waterline
+from linesplan import Frame, Waterline
+from linesplan.network import PLANES
 
 # Number of line segments per knot span
 SEGMENTS = 32
+# Number of points per spline when lines are next to each other
+POINT_COUNT = 100
 
 
 def get_curvature(line):
@@ -31,6 +34,40 @@ def get_curvature(line):
     return curves, np.concatenate(positions)
 
 
+def get_curvature_points(line):
+    """Get points to show the curvature next to that of other lines
+
+    The position along the hull is that of a frame or else the distance along the line.
+    For a frame, this distance is the position across the hull.
+
+    :param line: Frame, waterline or vertical with splines
+    :return: Array with the same number of points for each spline. These have a position
+        along and across the hull and the curvature, which isn't a number in the gaps of
+        a frame: there is no hull
+    """
+    result = []
+    for spline, (distances, curvature) in zip(line.splines, get_curvature(line)[0]):
+        points = np.zeros((POINT_COUNT, 3))
+        points[:, 1] = np.linspace(distances[0], distances[-1], POINT_COUNT)
+        is_known = np.isfinite(curvature)
+        if is_known.any():
+            points[:, 2] = np.interp(
+                points[:, 1], distances[is_known], curvature[is_known]
+            )
+        if isinstance(line, Frame):
+            gaps = Frame(_get_curve(spline)(get_parameters(spline))).get_gaps()
+            points[gaps[np.searchsorted(distances[1:-1], points[:, 1])], 2] = np.nan
+        result.append(points)
+    result = np.array(result)
+    if isinstance(line, Frame):
+        result[..., 0] = line.x
+    else:
+        _, name, _ = PLANES[type(line)]
+        result[..., 0] = line.points[0][0] + result[..., 1]
+        result[..., 1] = getattr(line, name)
+    return result
+
+
 def get_parameters(spline):
     """Get the parameters of points on a spline at the ends of short segments"""
     spans = np.unique(spline.knots)
@@ -38,16 +75,21 @@ def get_parameters(spline):
     return np.interp(np.arange(count) / SEGMENTS, np.arange(len(spans)), spans)
 
 
+def _get_curve(spline):
+    return interpolate.BSpline(spline.knots, np.array(spline.points), spline.degree)
+
+
 def _get_spline_curvature(spline):
     ts = get_parameters(spline)
-    curve = interpolate.BSpline(spline.knots, np.array(spline.points), spline.degree)
+    curve = _get_curve(spline)
     lengths = np.linalg.norm(np.diff(curve(ts), axis=0), axis=1)
     distances = np.concatenate(([0.0], np.cumsum(lengths)))
 
     curvature = np.zeros(len(ts))
     if spline.degree > 1:
-        dy, dz = curve.derivative(1)(ts).T
-        ddy, ddz = curve.derivative(2)(ts).T
+        # Unlike `derivative`, this also works for a spline with a corner
+        dy, dz = curve(ts, 1).T
+        ddy, ddz = curve(ts, 2).T
         speed = np.hypot(dy, dz)
         # There is no curvature where control points coincide
         is_known = speed > 1e-9 * max(speed.max(), 1e-9)
