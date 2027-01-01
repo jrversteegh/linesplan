@@ -2,7 +2,7 @@
 
 from pyqtgraph.Qt import QtWidgets
 
-DEFAULT_COUNT = 10
+DEFAULT_COUNT = 40
 
 # Title, label of the offset and its minimum, by axis to look along. At y=0 is the center
 # line, which isn't one of the verticals
