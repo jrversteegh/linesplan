@@ -27,8 +27,11 @@ and below it where the frame is hollow.
 Small black dots show the points of the frame to which its splines were fitted. The
 panel next to the 2D view has two actions for a frame that was changed: "Spline" fits
 the splines to these points again and "Adjust" moves the points to the nearest points on
-the splines. The panel also shows the position of the selected line and its numbers of
-points and control points. The view menu sets the side on which the panel is.
+the splines. "Redist" moves the points of a line along its splines, so there are more of
+them where the curvature is higher. After a change of the control points, this needs
+"Spline" or "Adjust" first. The panel also shows the position of the selected line and
+its numbers of points and control points. The view menu sets the side on which the panel
+is.
 
 When nothing is selected, the action "Add" adds an object at a distance that you
 provide: a frame when looking along the X axis, a vertical along the Y axis and a

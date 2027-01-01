@@ -5,6 +5,7 @@ import numpy as np
 from linesplan import Frame, Skin, Vertical, Waterline
 
 from .control import get_point_frame
+from .distribution import divide_count
 
 # Limits of the x, y and z of a new plan
 DEFAULT_LIMITS = np.array([[0.0, 0.0, 0.0], [10.0, 1.0, 1.0]])
@@ -59,7 +60,8 @@ def create_frame(lines, x, count):
         frame = skin.get_frame(x)
     sections = [np.asarray(section) for section in frame.sections()]
     point_frame = Frame(x=x)
-    for section, size in zip(sections, _divide_count(sections, count)):
+    lengths = [_get_distances(section)[-1] for section in sections]
+    for section, size in zip(sections, divide_count(lengths, count)):
         if point_frame.yz:
             point_frame.chines.append(len(point_frame.yz) - 1)
         line = _get_points(section, size)
@@ -117,16 +119,3 @@ def _get_points(line, count):
     distances = _get_distances(line)
     at = np.linspace(0.0, distances[-1], count)
     return np.column_stack([np.interp(at, distances, c) for c in line.T]).tolist()
-
-
-def _divide_count(sections, count):
-    """Divide a number of points over sections, which share the points at the chines
-
-    :return: List with the number of points of each section, at least 2
-    """
-    lengths = [_get_distances(section)[-1] for section in sections]
-    segments = [1] * len(sections)
-    while sum(segments) < count - 1:
-        sizes = [length / n for length, n in zip(lengths, segments)]
-        segments[int(np.argmax(sizes))] += 1
-    return [n + 1 for n in segments]

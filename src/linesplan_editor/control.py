@@ -11,6 +11,8 @@ import copy
 
 from linesplan import Frame
 
+from .distribution import distribute_by_curvature
+
 
 def get_control_points(frame):
     """Get list of control points of all splines in the frame"""
@@ -93,3 +95,12 @@ def adjust_points(frame, point_frame):
         line = [list(start), *spline.get_nearest(section[1:-1]), list(end)]
         yz += line[1 if yz else 0 :]
     point_frame.yz = yz
+
+
+def redistribute_points(frame, point_frame):
+    """Move the points of a point frame to where the splines have the most curvature
+
+    The number of points remains the same."""
+    point_frame.yz, point_frame.chines = distribute_by_curvature(
+        _get_splines(frame), len(point_frame.yz)
+    )

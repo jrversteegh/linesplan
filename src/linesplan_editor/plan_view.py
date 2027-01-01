@@ -319,7 +319,7 @@ class PlanView(pg.PlotWidget):
         for i in range(len(self._curves)):
             self._update_curve(i)
         self._update_end_curves()
-        self._update_section_curves()
+        self.update_section_curves()
         self._control_points.set_points(
             self._project(self._selected or 0, self._points)
         )
@@ -342,7 +342,8 @@ class PlanView(pg.PlotWidget):
             else:
                 curve.setData(line[:, 0], line[:, 2 if self._axis == "Y" else 1])
 
-    def _update_section_curves(self):
+    def update_section_curves(self):
+        """Update the waterlines and verticals after a change"""
         count = len(self._lines.waterlines)
         for i, curve in enumerate(self._section_curves):
             curve.setClickable(self._axis == ("Z" if i < count else "Y"))
@@ -632,6 +633,11 @@ class PlanViews(QtWidgets.QWidget):
         self.curvature_view.set_frame(self._frame)
         for view in self._views:
             view.update_selected(points if view is self.main_view else [])
+
+    def update_sections(self):
+        """Update the waterlines and verticals after a change"""
+        for view in self._views:
+            view.update_section_curves()
 
 
 def get_section_lines(lines):

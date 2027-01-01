@@ -36,6 +36,9 @@ class HullView(QtWidgets.QWidget):
     def select_section(self, *_):
         pass
 
+    def update_sections(self, *_):
+        pass
+
     def update_frame(self, *_):
         pass
 
@@ -392,7 +395,7 @@ class TestStatus(WindowTestCase):
                     for button in panel.findChildren(QtWidgets.QToolButton)
                     if button.isVisible()
                 ]
-                self.assertEqual(3, len(buttons))
+                self.assertEqual(4, len(buttons))
                 for box in boxes:
                     self.assertTrue(panel.rect().contains(box.geometry()))
                     self.assertGreaterEqual(
@@ -449,7 +452,8 @@ class TestActions(WindowTestCase):
         return enabled.pop()
 
     def test_availability(self):
-        self.assertEqual(["Spline", "Adjust", "Delete"], self.get_visible())
+        expected = ["Spline", "Adjust", "Redist", "Delete"]
+        self.assertEqual(expected, self.get_visible())
         self.assertFalse(self.is_enabled())
         self.move()
         self.assertTrue(self.is_enabled())
@@ -493,6 +497,87 @@ class TestActions(WindowTestCase):
         change = line_distance(*lines)
         self.assertLess(line_distance(lines[1], frame.yz), 0.1 * change)
         self.check_undo(states)
+
+    def test_redist(self):
+        redist, spline, adjust = (
+            self.actions[n] for n in ("Redist", "Spline", "Adjust")
+        )
+        frame, point_frame = (
+            frames[20]
+            for frames in (self.window._lines.frames, self.window._point_frames)
+        )
+        line, chines = frame.yz, point_frame.chines
+        states = [self.get_state()]
+        self.assertTrue(redist.isEnabled())
+        redist.trigger()
+        states.append(self.get_state())
+        self.assertEqual(line, frame.yz)
+        self.assertNotEqual(states[0][1], states[1][1])
+        self.assertEqual(len(states[0][1]), len(states[1][1]))
+        self.assertNotEqual(chines, point_frame.chines)
+        # The points changed since the splines were fitted, but are on these
+        self.assertTrue(self.is_enabled())
+        self.assertTrue(redist.isEnabled())
+        self.move()
+        states.append(self.get_state())
+        self.assertFalse(redist.isEnabled())
+        adjust.trigger()
+        states.append(self.get_state())
+        self.assertTrue(redist.isEnabled())
+        self.move()
+        states.append(self.get_state())
+        self.assertFalse(redist.isEnabled())
+        spline.trigger()
+        states.append(self.get_state())
+        self.assertTrue(redist.isEnabled())
+        self.window._undo_stack.undo()
+        self.assertFalse(redist.isEnabled())
+        self.window._undo_stack.redo()
+        self.assertTrue(redist.isEnabled())
+        self.check_undo(states)
+        self.window._undo_stack.setIndex(0)
+        self.assertEqual(chines, point_frame.chines)
+
+    def test_redist_during_keys(self):
+        """Not when a control point moved just now"""
+        window = self.window
+        main_view = window._plan_views.main_view
+        window._plan_views.select_point(5)
+        QtTest.QTest.keyPress(main_view, QtCore.Qt.Key.Key_Right)
+        points = window._point_frames[20].yz
+        self.actions["Redist"].trigger()
+        self.assertEqual(1, window._undo_stack.count())
+        self.assertEqual(points, window._point_frames[20].yz)
+        self.assertFalse(self.actions["Redist"].isEnabled())
+
+    def test_redist_sections(self):
+        window, stack = self.window, self.window._undo_stack
+        for axis, offset in (("Z", 1.0), ("Y", 0.5)):
+            window.add(axis, offset, 40)
+        lines = window._lines
+        for index, line in enumerate((lines.waterlines[0], lines.verticals[0])):
+            with self.subTest(index=index):
+                window.select_section(index)
+                self.assertTrue(self.actions["Redist"].isEnabled())
+                self.assertEqual(["Redist", "Delete"], self.get_visible())
+                points, shape = line.points, line.to_line()
+                self.actions["Redist"].trigger()
+                changed = line.points
+                self.assertEqual(40, len(changed))
+                self.assertEqual([points[0], points[-1]], [changed[0], changed[-1]])
+                self.assertNotEqual(points, changed)
+                self.assertLess(line_distance(shape, line.to_line()), 0.01)
+                self.assertEqual(index, window._selected_section)
+                window.select(None)
+                stack.undo()
+                self.assertEqual(index, window._selected_section)
+                self.assertEqual(points, line.points)
+                stack.redo()
+                self.assertEqual(changed, line.points)
+        # A point that refers to a frame can't move
+        line.points[3] = lines.frames[5]
+        window.select_section(1)
+        self.assertFalse(self.actions["Redist"].isEnabled())
 
     def check_undo(self, states):
         stack = self.window._undo_stack

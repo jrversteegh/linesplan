@@ -14,9 +14,11 @@ from linesplan_editor.control import (
     get_control_points,
     get_point_frame,
     move_control_point,
+    redistribute_points,
     set_control_points,
 )
 from linesplan_editor.curvature import get_curvature
+from linesplan_editor.distribution import distribute_by_curvature, divide_count
 
 
 class TestControl(unittest.TestCase):
@@ -103,6 +105,64 @@ class TestPointFrame(unittest.TestCase):
         fit_splines(self.frame, self.point_frame)
         change = line_distance(self.points, before.yz)
         self.assertLess(line_distance(before.yz, self.frame.yz), 0.1 * change)
+
+    def test_redistribute_points(self):
+        before = copy.deepcopy(self.frame)
+        redistribute_points(self.frame, self.point_frame)
+        self.assertEqual(before.yz, self.frame.yz)
+        points, chines = self.point_frame.yz, self.point_frame.chines
+        self.assertEqual(len(self.points), len(points))
+        # The keel is straight and the side turns more than the deck
+        self.assertEqual(1, chines[0])
+        self.assertGreater(chines[1] - chines[0], len(points) - 1 - chines[1])
+        for index, old in zip((0, *chines, -1), (0, 1, 20, -1)):
+            self.assertEqual(self.points[old], points[index])
+        self.assertLess(line_distance(self.frame.yz, points), 0.02)
+        # Again gives the same and a fit nearly keeps the shape
+        redistribute_points(self.frame, self.point_frame)
+        self.assertEqual(points, self.point_frame.yz)
+        fit_splines(self.frame, self.point_frame)
+        self.assertLess(line_distance(before.yz, self.frame.yz), 0.02)
+
+
+class TestDistribution(unittest.TestCase):
+
+    def test_divide_count(self):
+        self.assertEqual([4, 2, 3], divide_count([3, 0, 2], 7))
+        self.assertEqual([2, 2], divide_count([3, 2], 2))
+
+    def test_proportional(self):
+        spline = BSpline([[0, 0], [2, 0], [3, 0.5], [3.2, 2], [3, 4], [3.1, 6]])
+        frame = Frame(x=0)
+        frame.splines = [spline]
+        count = 400
+        points, chines = distribute_by_curvature([spline], count)
+        self.assertEqual(count, len(points))
+        self.assertEqual([], chines)
+        ((distances, curvature),), _ = get_curvature(frame)
+        lengths = np.linalg.norm(np.diff(points, axis=0), axis=1)
+        middles = np.cumsum(lengths) - lengths / 2
+        expected = np.abs(np.interp(middles, distances, curvature))
+        # Without the large distances around the point without curvature
+        is_known = expected > 0.1 * expected.max()
+        self.assertGreater(is_known.sum(), 0.8 * count)
+        ratios = (1 / lengths / expected)[is_known]
+        np.testing.assert_allclose(ratios, np.median(ratios), rtol=0.05)
+
+    def test_straight(self):
+        splines = [BSpline([[0, 0], [3, 0]]), BSpline([[3, 0], [3, 1], [3, 2]])]
+        points, chines = distribute_by_curvature(splines, 6)
+        expected = [[0, 0], [1, 0], [2, 0], [3, 0], [3, 1], [3, 2]]
+        np.testing.assert_allclose(points, expected, atol=1e-9)
+        self.assertEqual([3], chines)
+
+    def test_coinciding_points(self):
+        # Sharp corner in the spline
+        corner = [[2, 0]] * 4
+        spline = BSpline([[0, 0], [1, 0], *corner, [2, 1], [2, 2]])
+        points, _ = distribute_by_curvature([spline], 9)
+        self.assertTrue(np.all(np.isfinite(points)))
+        self.assertEqual(9, len({tuple(point) for point in points}))
 
 
 class TestCurvature(unittest.TestCase):

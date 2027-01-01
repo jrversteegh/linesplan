@@ -56,7 +56,7 @@ class HullView(gl.GLViewWidget):
         for i, (line, frame) in enumerate(zip(self._lines, frames)):
             self.addItem(line)
             self.update_frame(i, frame)
-        lines = [line * [1, side, 1] for line in sections for side in (1, -1)]
+        lines = _get_both_sides(sections)
         self._sections = [
             gl.GLLinePlotItem(
                 pos=line, color=FRAME_COLOR, antialias=True, glOptions="translucent"
@@ -112,6 +112,11 @@ class HullView(gl.GLViewWidget):
             width=3 if selected else 1,
         )
 
+    def update_sections(self, sections):
+        """Update the waterlines and verticals after a change"""
+        for item, line in zip(self._sections, _get_both_sides(sections)):
+            item.setData(pos=line)
+
     def update_surface(self, patches):
         """Update the surface after a change of a frame
 
@@ -130,6 +135,10 @@ class HullView(gl.GLViewWidget):
             faces=np.concatenate(faces),
             vertexColors=np.concatenate(colors),
         )
+
+
+def _get_both_sides(lines):
+    return [line * [1, side, 1] for line in lines for side in (1, -1)]
 
 
 def _get_frame_line(frame):

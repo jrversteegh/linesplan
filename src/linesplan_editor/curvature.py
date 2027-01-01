@@ -27,15 +27,20 @@ def get_curvature(frame):
     return curves, np.concatenate(positions)
 
 
-def _get_spline_curvature(spline):
+def get_parameters(spline):
+    """Get the parameters of points on a spline at the ends of short segments"""
     spans = np.unique(spline.knots)
     count = (len(spans) - 1) * SEGMENTS + 1
-    ts = np.interp(np.arange(count) / SEGMENTS, np.arange(len(spans)), spans)
+    return np.interp(np.arange(count) / SEGMENTS, np.arange(len(spans)), spans)
+
+
+def _get_spline_curvature(spline):
+    ts = get_parameters(spline)
     curve = interpolate.BSpline(spline.knots, np.array(spline.points), spline.degree)
     lengths = np.linalg.norm(np.diff(curve(ts), axis=0), axis=1)
     distances = np.concatenate(([0.0], np.cumsum(lengths)))
 
-    curvature = np.zeros(count)
+    curvature = np.zeros(len(ts))
     if spline.degree > 1:
         dy, dz = curve.derivative(1)(ts).T
         ddy, ddz = curve.derivative(2)(ts).T

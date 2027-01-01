@@ -113,7 +113,9 @@ class ActionPanel(QtWidgets.QToolBar):
 
     def _run(self, action):
         self.started.emit()
-        action.run()
+        # Changes that were finished just now can make the action impossible
+        if action.is_available() and action.is_enabled():
+            action.run()
         self.refresh()
 
     def refresh(self):

@@ -6,7 +6,15 @@ from pathlib import Path
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from linesplan import Frame, Lines, Skin, Waterline, load_lines_plan, save_lines_plan
+from linesplan import (
+    Frame,
+    FrameTop,
+    Lines,
+    Skin,
+    Waterline,
+    load_lines_plan,
+    save_lines_plan,
+)
 
 from .action_panel import SIDES, Action, ActionPanel, Status
 from .add_dialog import AddDialog
@@ -16,8 +24,10 @@ from .control import (
     get_control_points,
     get_point_frame,
     move_control_point,
+    redistribute_points,
 )
 from .creation import create_frame, create_vertical, create_waterline, get_minimum_count
+from .distribution import distribute_by_curvature
 from .hull_view import HullView
 from .plan_view import PlanViews, get_section_lines
 from .preferences import get_relative, load_preferences, save_preferences
@@ -61,6 +71,8 @@ class Window(QtWidgets.QMainWindow):
         self._point_frames = []
         # Frames that were changed since their splines were fitted
         self._changed = set()
+        # Frames with splines that were changed since their points were on these
+        self._unsynchronized = set()
         self._skin = None
         self._selected = None  # Index of a frame
         self._selected_section = None  # Index in the waterlines and verticals
@@ -115,6 +127,13 @@ class Window(QtWidgets.QMainWindow):
         def is_enabled():
             return self._lines.frames[self._selected] in self._changed
 
+        def is_synchronized():
+            line = self._get_selected_line()
+            if isinstance(line, Frame):
+                return line not in self._unsynchronized
+            # Points that refer to a frame can't move
+            return not any(isinstance(p, (Frame, FrameTop)) for p in line.points)
+
         return [
             Action(
                 "Add",
@@ -135,6 +154,13 @@ class Window(QtWidgets.QMainWindow):
                 self._adjust_points,
                 is_available,
                 is_enabled,
+            ),
+            Action(
+                "Redist",
+                "Redistribute the points by curvature",
+                self._redistribute_points,
+                is_line_selected,
+                is_synchronized,
             ),
             Action(
                 "Delete", "Remove the selected line", self._delete, is_line_selected
@@ -322,6 +348,7 @@ class Window(QtWidgets.QMainWindow):
         self._is_fitted = bool(to_fit)
         self._point_frames = point_frames
         self._changed = set()
+        self._unsynchronized = set()
         self._undo_stack.clear()
         self._show_lines(is_new=True)
 
@@ -425,18 +452,22 @@ class Window(QtWidgets.QMainWindow):
     def _get_state(self):
         """Get what can be changed of the selected frame"""
         frame = self._lines.frames[self._selected]
-        points = self._point_frames[self._selected].yz
-        return copy.deepcopy((frame.splines, points, frame in self._changed))
+        point_frame = self._point_frames[self._selected]
+        points = point_frame.yz, point_frame.chines
+        flags = frame in self._changed, frame in self._unsynchronized
+        return copy.deepcopy((frame.splines, points, flags))
 
     def _set_state(self, index, state):
         """Set what can be changed of a frame"""
         frame = self._lines.frames[index]
-        frame.splines, self._point_frames[index].yz, is_changed = copy.deepcopy(state)
+        frame.splines, points, flags = copy.deepcopy(state)
         frame.update_from_splines()
-        if is_changed:
-            self._changed.add(frame)
-        else:
-            self._changed.discard(frame)
+        self._point_frames[index].yz, self._point_frames[index].chines = points
+        for frames, flag in zip((self._changed, self._unsynchronized), flags):
+            if flag:
+                frames.add(frame)
+            else:
+                frames.discard(frame)
         if index != self._selected:
             self.select(index)
         self._update_views()
@@ -463,6 +494,7 @@ class Window(QtWidgets.QMainWindow):
         frame = self._lines.frames[self._selected]
         if [s.points for s in frame.splines] != [s.points for s in splines]:
             self._changed.add(frame)
+            self._unsynchronized.add(frame)
             self._push_edit(self._before)
 
     def _push_edit(self, before):
@@ -475,6 +507,7 @@ class Window(QtWidgets.QMainWindow):
         frame, before = self._lines.frames[self._selected], self._get_state()
         fit_splines(frame, self._point_frames[self._selected])
         self._changed.discard(frame)
+        self._unsynchronized.discard(frame)
         self._push_edit(before)
 
     def _adjust_points(self):
@@ -482,7 +515,32 @@ class Window(QtWidgets.QMainWindow):
         frame, before = self._lines.frames[self._selected], self._get_state()
         adjust_points(frame, self._point_frames[self._selected])
         self._changed.add(frame)
+        self._unsynchronized.discard(frame)
         self._push_edit(before)
+
+    def _redistribute_points(self):
+        """Move the points of the selected line to where it has the most curvature"""
+        line = self._get_selected_line()
+        if isinstance(line, Frame):
+            before = self._get_state()
+            redistribute_points(line, self._point_frames[self._selected])
+            self._changed.add(line)
+            self._push_edit(before)
+            return
+        set_points = partial(self._set_section_points, self._selected_section)
+        before = line.points, line.chines
+        after = distribute_by_curvature(line.get_splines(), len(line.points))
+        self._undo_stack.push(EditCommand(set_points, before, after))
+
+    def _set_section_points(self, index, state):
+        """Set the points and chines of a waterline or vertical"""
+        if index != self._selected_section:
+            self.select_section(index)
+        line = self._get_selected_line()
+        line.points, line.chines = (items[:] for items in state)
+        self._plan_views.update_sections()
+        self._hull_view.update_sections(get_section_lines(self._lines))
+        self._action_panel.refresh()
 
     def _add(self):
         """Ask for the properties of a new object in the plane of the 2D view"""
