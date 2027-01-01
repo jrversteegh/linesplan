@@ -220,6 +220,19 @@ class TestPlanViews(unittest.TestCase):
         self.views.set_lines(self.lines)
         self.assertEqual([True, True], [b.isHidden() for b in both])
 
+    def test_step_keys(self):
+        steps = []
+        self.views.step_clicked.connect(steps.append)
+        self.views.activateWindow()
+        QtTest.QTest.qWait(50)
+        for index, expected in ((1, [1, -1]), (0, [1]), (3, [-1]), (None, [])):
+            with self.subTest(index=index):
+                steps.clear()
+                self.views.select(index, [])
+                for key in (KEYS.Key_PageUp, KEYS.Key_PageDown):
+                    QtTest.QTest.keyClick(self.view, key)
+                self.assertEqual(expected, steps)
+
     def test_original_points(self):
         def get_dots():
             data = self.view._original_points.data

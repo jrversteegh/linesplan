@@ -19,11 +19,11 @@ linesplan-editor tests/data/tally_ho.json
 
 Click a frame in the 2D view to select it. To change it, click one of its control points
 and drag that or move it with the arrow keys. Another click on the point or the frame
-deselects it. The "<" and ">" buttons select the previous and next frame. The tiles
-above this view choose the axis to look along. The view below it shows the curvature
-along the selected frame: above the line where the frame is round and below it where the
-frame is hollow. When the file has no splines yet, small black dots show the points to
-which the splines were fitted.
+deselects it. The "<" and ">" buttons or page down and page up select the previous and
+next frame. The tiles above this view choose the axis to look along. The view below it
+shows the curvature along the selected frame: above the line where the frame is round
+and below it where the frame is hollow. When the file has no splines yet, small black
+dots show the points to which the splines were fitted.
 
 The editor keeps the sizes of its window and views in `editor.json` in the configuration
 directory of the user, which is `~/.config/linesplan` on Linux.

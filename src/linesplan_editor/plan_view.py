@@ -2,7 +2,7 @@
 
 import numpy as np
 import pyqtgraph as pg
-from pyqtgraph.Qt import QtCore, QtWidgets
+from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from .curvature import get_curvature
 
@@ -390,7 +390,7 @@ class StepButtons(QtCore.QObject):
     """Buttons in the top corners of a view to step through a list of curves
 
     They don't know what the curves are, just which one is selected and how many there
-    are."""
+    are. Page down and page up are the shortcuts for previous and next."""
 
     clicked = QtCore.Signal(int)  # Step: -1 or 1
 
@@ -404,6 +404,13 @@ class StepButtons(QtCore.QObject):
         layout.addWidget(self.next, 0, QtCore.Qt.AlignmentFlag.AlignTop)
         self.previous.clicked.connect(lambda: self.clicked.emit(-1))
         self.next.clicked.connect(lambda: self.clicked.emit(1))
+        # A shortcut of the button itself doesn't click while the key is held
+        keys = QtCore.Qt.Key
+        for key, button in (
+            (keys.Key_PageDown, self.previous),
+            (keys.Key_PageUp, self.next),
+        ):
+            QtGui.QShortcut(key, view).activated.connect(button.click)
         self.set_selected(None, 0)
 
     @staticmethod
@@ -423,9 +430,8 @@ class StepButtons(QtCore.QObject):
         """
         for button in (self.previous, self.next):
             button.setVisible(index is not None)
-        if index is not None:
-            self.previous.setEnabled(index > 0)
-            self.next.setEnabled(index < count - 1)
+        self.previous.setEnabled(index is not None and index > 0)
+        self.next.setEnabled(index is not None and index < count - 1)
 
 
 class Tile(QtWidgets.QPushButton):
