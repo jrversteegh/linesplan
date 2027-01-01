@@ -5,7 +5,16 @@ from pathlib import Path
 
 import numpy as np
 
-from linesplan import BSpline, Frame, Lines, Skin, Vertical, Waterline, load_lines_plan
+from linesplan import (
+    BSpline,
+    Frame,
+    Gunwale,
+    Lines,
+    Skin,
+    Vertical,
+    Waterline,
+    load_lines_plan,
+)
 from linesplan.lines import get_hull_volume, line_distance
 from linesplan.triangulation import triangulate
 
@@ -92,7 +101,7 @@ class TestSkin(unittest.TestCase):
         self.lines.fit_splines()
 
     def test_follows_frames(self):
-        patches = Skin(self.lines).get_patches()
+        patches = Skin(self.lines).get_patches(has_bulwark=False)
         self.assertEqual(4, len(patches))  # Three sections and the transom
         for i in (1, 3, 10, 22, 35, 43):
             frame = self.lines.frames[i]
@@ -136,7 +145,7 @@ class TestSkin(unittest.TestCase):
             with self.subTest(name=name):
                 lines = load_lines_plan(scriptdir / f"../data/{name}.json")
                 lines.fit_splines()
-                patches = Skin(lines).get_patches()
+                patches = Skin(lines).get_patches(has_bulwark=False)
                 # The stem and keel of the Tally Ho are narrower than the row distance
                 if name == "tally_ho":
                     patches = patches[1:]
@@ -203,6 +212,7 @@ class TestMesh(ClosedMeshTest):
                 lines.fit_splines()
                 lines.center_line = None
                 lines.deck_line = None
+                lines.gunwale = None
                 lines.transom = None
                 vertices, faces = Skin(lines).get_mesh()
                 self.check_closed(vertices, faces)
@@ -266,6 +276,7 @@ class TestEnds(ClosedMeshTest):
     def setUp(self):
         self.lines = load_lines_plan(scriptdir / "../data/tally_ho.json")
         self.lines.fit_splines()
+        self.lines.gunwale = None
 
     def test_mesh(self):
         center_line, transom = self.lines.center_line, self.lines.transom
@@ -457,6 +468,135 @@ class TestEnds(ClosedMeshTest):
             self.assertEqual(
                 getattr(original, name).chines, getattr(loaded, name).chines
             )
+
+
+class TestBulwark(ClosedMeshTest):
+
+    def setUp(self):
+        # A box of 8 x 2 x 1
+        self.lines = Lines()
+        for x in (0, 2, 4, 6, 8):
+            frame = Frame([[0, 0], [1, 0], [1, 1], [0, 1]], x=x)
+            frame.chines = [1, 2]
+            self.lines.add_frame(frame)
+        self.lines.gunwale = Gunwale([[0, 1, 1.4], [8, 1, 1.4]], 0.1, 0.05)
+        # Of the cross section on one side: the wall and the slope below the gunwale
+        self.area = 0.4 * 0.05 + 0.05**2 / 2
+
+    def get_mesh(self, lines=None, size=0.1):
+        """Get mesh, which is always closed, and the volume of the bulwark"""
+        lines = lines or self.lines
+        vertices, faces = Skin(lines, size).get_mesh()
+        self.check_closed(vertices, faces)
+        gunwale, lines.gunwale = lines.gunwale, None
+        volume = get_volume(vertices, faces) - get_volume(*Skin(lines, size).get_mesh())
+        lines.gunwale = gunwale
+        return np.array(vertices), volume
+
+    def test_shape(self):
+        vertices, volume = self.get_mesh()
+        self.assertAlmostEqual(2 * 8 * self.area, volume)
+        np.testing.assert_allclose(vertices.max(axis=0), [8, 1, 1.4])
+        corners = {(y, z) for y, z in vertices[vertices[:, 2] > 1.01][:, 1:].round(6)}
+        expected = {(1, 1.4), (0.9, 1.4), (0.95, 1.35)}
+        self.assertEqual(expected | {(-y, z) for y, z in expected}, corners)
+        # The deck ends at the bulwark
+        deck = vertices[(vertices[:, 2] == 1) & (np.abs(vertices[:, 1]) < 0.999)]
+        self.assertAlmostEqual(0.95, deck[:, 1].max())
+
+    def test_narrow(self):
+        """Gunwale that isn't wider than the bulwark"""
+        for width, area in ((0.05, 0.02), (0.02, 0.02 - 0.03**2 / 2)):
+            self.lines.gunwale.width = width
+            self.assertAlmostEqual(2 * 8 * area, self.get_mesh()[1])
+
+    def test_slope(self):
+        """The thickness is perpendicular to the wall"""
+        gunwale = self.lines.gunwale
+        gunwale.points, gunwale.width = [[0, 1.3, 1.4], [8, 1.3, 1.4]], 0.0625
+        self.assertAlmostEqual(2 * 8 * 0.0625 * 0.4, self.get_mesh()[1])
+
+    def test_short(self):
+        for points in ([[3, 1, 1.4], [6.123, 1, 1.4]], [[6.123, 1, 1.4], [3, 1, 1.4]]):
+            self.lines.gunwale.points = points
+            vertices, volume = self.get_mesh()
+            self.assertAlmostEqual(2 * 3.123 * self.area, volume)
+            xs = vertices[vertices[:, 2] > 1.01][:, 0]
+            np.testing.assert_allclose([xs.min(), xs.max()], [3, 6.123])
+
+    def test_long(self):
+        """Ends that aren't exactly above those of the deck"""
+        self.lines.gunwale.points = [[-0.2, 1, 1.4], [8.3, 1, 1.4]]
+        vertices, volume = self.get_mesh()
+        self.assertAlmostEqual(2 * 8.25 * self.area, volume, delta=3e-3)
+        self.assertAlmostEqual(8.5, np.ptp(vertices[:, 0]))
+
+    def test_corner(self):
+        """A chine of the gunwale is exactly in the mesh"""
+        gunwale = self.lines.gunwale
+        gunwale.points = [
+            [0, 1, 1.4],
+            [3.21, 1, 1.4],
+            [3.21 + 1e-3, 1, 1.2],
+            [8, 1, 1.2],
+        ]
+        gunwale.chines = [1, 2]
+        vertices, _ = self.get_mesh()
+        for point in gunwale.points:
+            distances = np.linalg.norm(vertices - point, axis=1)
+            self.assertLess(distances.min(), 1e-6)
+
+    def test_without_deck(self):
+        """The flat deck that closes the hull also gets a bulwark"""
+        for frame in self.lines.frames:
+            frame.yz, frame.chines = frame.yz[:-1], [1]
+        self.assertAlmostEqual(2 * 8 * self.area, self.get_mesh()[1])
+
+    def test_other_lines(self):
+        """New lines don't depend on the bulwark"""
+        skin = Skin(self.lines, 0.1)
+        frame = skin.get_frame(3)
+        self.assertEqual(2, len(frame.chines))
+        self.assertLess(line_distance(self.lines.frames[0].yz, frame.yz), 1e-9)
+        self.assertRaises(ValueError, skin.get_waterline, 1.2)
+        self.assertEqual(
+            len(skin.get_patches()) - 1, len(skin.get_patches(has_bulwark=False))
+        )
+
+    def test_impossible(self):
+        self.lines.gunwale.points = [[0, 1, 1.4], [4, 1, 0.8], [8, 1, 1.4]]
+        with self.assertRaisesRegex(ValueError, "Gunwale is below"):
+            Skin(self.lines, 0.1).get_mesh()
+        self.lines.gunwale.points = [[10, 1, 1.4], [12, 1, 1.4]]
+        with self.assertRaisesRegex(ValueError, "Gunwale should be above"):
+            Skin(self.lines, 0.1).get_mesh()
+        # Closed frame without a corner at the deck
+        self.lines.gunwale.points = [[0, 1, 1.4], [8, 1, 1.4]]
+        for frame in self.lines.frames:
+            frame.chines = []
+        with self.assertRaisesRegex(ValueError, "frames with a deck"):
+            Skin(self.lines, 0.1).get_mesh()
+
+    def test_bow(self):
+        """Both sides meet at the bow"""
+        lines = load_lines_plan(scriptdir / "../data/tally_ho.json")
+        lines.fit_splines()
+        gunwale = lines.gunwale
+        self.assertEqual((0.2, 0.1), (gunwale.width, gunwale.bulwark_thickness))
+        line = np.array(gunwale.xyz)
+        edge = np.array([frame.yz[frame.get_deck_index()] for frame in lines.frames])
+        height = np.mean(line[1:-1, 2] - edge[:, 1])
+        length = 2 * np.hypot(*np.diff(line[:, :2], axis=0).T).sum()
+        # The last one is thinner than half the width of the stem
+        for width, thickness in ((0.2, 0.1), (0.05, 0.05), (0.03, 0.05), (0.01, 0.01)):
+            with self.subTest(width=width, thickness=thickness):
+                gunwale.width, gunwale.bulwark_thickness = width, thickness
+                vertices, volume = self.get_mesh(lines, 0.08)
+                slope = (width - thickness) * abs(width - thickness) / 2
+                area = height * thickness + slope
+                self.assertAlmostEqual(1, volume / (length * area), delta=0.07)
+                self.assertAlmostEqual(line[:, 2].max(), vertices[:, 2].max())
+                self.assertAlmostEqual(line[:, 0].min(), vertices[:, 0].min())
 
 
 class TestFollowCurves(unittest.TestCase):

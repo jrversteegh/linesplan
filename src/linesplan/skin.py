@@ -4,6 +4,7 @@ import numpy as np
 from scipy import interpolate
 from scipy.spatial import cKDTree
 
+from .bulwark import Bulwark
 from .lines import Frame, Vertical, Waterline, get_branch
 from .offsets import Offsets
 from .triangulation import triangulate
@@ -28,6 +29,8 @@ class Skin:
     line, if the lines plan has these. On the center line, the lowest chines end at the
     chines of the center line, the next at the chines of the deck line and others where
     the deck line ends.
+
+    With a gunwale, there is a bulwark on the edge of the deck.
     """
 
     # Number of segments of the edges between two frames and beyond the frames
@@ -127,17 +130,19 @@ class Skin:
         used, faces = np.unique(faces, return_inverse=True)
         return vertices[used].tolist(), faces.reshape(-1, 3).tolist()
 
-    def get_patches(self):
+    def get_patches(self, has_bulwark=True):
         """Get list with the parts of the surface on one side of the hull
 
-        There is a patch for each section of the frames and one for each flat end.
+        There is a patch for each section of the frames, one for each flat end and one for
+        the bulwark.
         Adjacent patches have the same points on the edge between them.
 
+        :param has_bulwark: Whether to include the bulwark, if there is a gunwale
         :return: List of tuples of arrays: points and triangles, which are three indices
             of points, counterclockwise when viewed from the outside
         """
-        sections, ends = self._get_patches()
-        return [*sections.values(), *ends]
+        sections, others = self._get_patches(has_bulwark and bool(self.lines.gunwale))
+        return [*sections.values(), *others]
 
     def get_frame(self, x):
         """Get a frame by cutting the surface
@@ -196,8 +201,11 @@ class Skin:
             raise ValueError(f"Surface doesn't reach {'xyz'[axis]}={level}")
         return cut if cut[0, X] <= cut[-1, X] else cut[::-1]
 
-    def _get_patches(self):
-        """Get patches of the sections by index and a list with those of flat ends"""
+    def _get_patches(self, has_bulwark=False):
+        """Get patches of the sections by index and a list with the others
+
+        :param has_bulwark: Whether to add the bulwark. The section of the deck ends there
+        """
         self._bottom, self._deck = None, None
         if self.lines.center_line:
             self._bottom, self._deck = self.lines.center_line.split_deck()
@@ -222,7 +230,8 @@ class Skin:
         guides, outlines = {}, {}
         for i in range(len(frames[0])):
             lines = [frame[i] for frame in frames]
-            if self._is_straight(lines) and not (curves and i < self._get_side_count()):
+            needs_guides = curves if i < self._get_side_count() else has_bulwark
+            if self._is_straight(lines) and not needs_guides:
                 continue
             rows = frame_rows
             if rows[0] > 0:
@@ -237,16 +246,30 @@ class Skin:
 
         sides = [self._sample(edges[:, i]) for i in range(edges.shape[1])]
         samples = [[self._sample(line) for line in end] for end in ends]
-        sections, flat_ends = {}, []
-        for i in range(len(frames[0])):
-            boundary = _join(
-                sides[i], samples[1][i], sides[i + 1][::-1], samples[0][i][::-1]
+        sections, flat_ends, others = {}, [], []
+        if has_bulwark:
+            deck = self._get_side_count()
+            if deck == len(frames[0]):
+                raise ValueError("Gunwale needs frames with a deck")
+            bulwark = Bulwark(self.lines.gunwale, sides[deck])
+            sides[deck] = bulwark.edge
+            deck_boundary = self._end_deck(
+                bulwark, sides[-1], guides[deck], [end[deck] for end in ends], samples
             )
+            others.append(bulwark.get_patch())
+        for i in range(len(frames[0])):
+            edge = None
+            if has_bulwark and i == deck:
+                edge, boundary = bulwark.foot, deck_boundary
+            else:
+                boundary = _join(
+                    sides[i], samples[1][i], sides[i + 1][::-1], samples[0][i][::-1]
+                )
             if len(boundary) < 3:
                 continue
             if i in guides:
                 direction = _get_direction(outlines[i])
-                sections[i] = self._get_patch(boundary, guides[i], direction)
+                sections[i] = self._get_patch(boundary, guides[i], direction, edge)
             else:
                 pair = edges[:, [i, i + 1]]
                 sections[i] = self._get_straight_patch(boundary, pair)
@@ -255,7 +278,65 @@ class Skin:
             y, z = outline[:, Y], outline[:, Z]
             if abs(np.sum(y * np.roll(z, -1) - z * np.roll(y, -1))) > 1e-6:
                 flat_ends.append(self._get_flat_end(outline, _join(*lines), direction))
-        return sections, flat_ends
+        return sections, flat_ends + others
+
+    def _end_deck(self, bulwark, center, guides, ends, samples):
+        """End the deck at the foot of the bulwark
+
+        :param bulwark: Bulwark. The points at its foot get the height of the deck
+        :param center: Points on the center of the deck
+        :param guides: Guides on the deck
+        :param ends: Lines from the edge of the deck to its center on both ends of the hull
+        :param samples: For both ends the points on each of the sections. On the deck,
+            these get a point at the foot of the bulwark
+        :return: Points around the deck inside the bulwark, empty when there is none
+        """
+        foot, edge = bulwark.foot, bulwark.edge
+        stops = []
+        for line, row in zip(ends, (0, -1)):
+            stops.append(None)
+            if line[0, Y] < 1e-9:
+                continue
+            stops[-1] = _interpolate(foot[row, [Y]], line[::-1, Y], line[::-1])[0]
+            shift = stops[-1][X] - foot[row, X]
+            distances = np.abs(foot[:, X] - foot[row, X])
+            reach = max(4.0 * abs(shift), 1e-9)
+            foot[:, X] += shift * np.clip(1.0 - distances / reach, 0.0, 1.0)
+
+        xs = foot[:, X]
+        points = [_get_points_at(xs, edge), _get_points_at(xs, center)]
+        for guide in guides:
+            points.append(_get_points_at(xs, guide.line))
+            points[-1][~guide.is_used(xs)] = np.nan
+        for i, section in enumerate(np.stack(points, axis=1)):
+            section = section[~np.isnan(section[:, 0])]
+            if len(section):
+                section = section[np.argsort(section[:, 0], kind="stable")]
+                foot[i, Z] = np.interp(foot[i, Y], *section.T)
+        for i, (line, stop) in enumerate(zip(ends, stops)):
+            if stop is not None:
+                foot[-i] = stop
+                line = np.concatenate(([stop], line[line[:, Y] < stop[Y] - 1e-9]))
+                stops[i] = self._sample(line)
+                before = samples[i][-1]
+                samples[i][-1] = np.concatenate((edge[[-i]], stops[i]))
+                # A section of the side has the same edge when the stem is flat
+                for j, side in enumerate(samples[i][:-1]):
+                    count = len(side) - len(before)
+                    if count >= 0 and np.array_equal(side[count:], before[::-1]):
+                        side = side[:count], samples[i][-1][::-1]
+                        samples[i][j] = np.concatenate(side)
+
+        inside = np.flatnonzero(foot[:, Y] > 0.0)
+        if len(inside) == 0:
+            return foot[:0]
+        first, last = max(inside[0] - 1, 0), min(inside[-1] + 1, len(foot) - 1)
+        if foot[first, Y] == 0.0:
+            center, stops[0] = center[center[:, X] > foot[first, X] + 1e-6], None
+        if foot[last, Y] == 0.0:
+            center, stops[1] = center[center[:, X] < foot[last, X] - 1e-6], None
+        stern, bow = (foot[:0] if stop is None else stop for stop in stops)
+        return _join(foot[first : last + 1], bow, center[::-1], stern[::-1])
 
     def _get_side_count(self):
         """Get number of sections without the deck"""
@@ -694,7 +775,7 @@ class Skin:
                     line = np.insert(line, 0, xs[row], axis=1)
                     outlines[i] = [*outlines[i], line]
 
-    def _get_patch(self, boundary, guides, direction):
+    def _get_patch(self, boundary, guides, direction, edge=None):
         """Get points and triangles of a section of the surface
 
         :param boundary: Points around the section, counterclockwise when viewed from
@@ -702,11 +783,15 @@ class Skin:
         :param guides: Curves that the surface follows
         :param direction: Direction in the plane of the frames, in which the section goes
             forward
+        :param edge: Line on the section. Leaves out the part outside of it
         """
         lines = {Z: [], Y: []}
         for guide in guides:
             line = self._divide(guide.line)
-            lines[guide.axis].append(line[guide.is_used(line[:, X])])
+            line = line[guide.is_used(line[:, X])]
+            if edge is not None:
+                line = line[line[:, Y] < np.interp(line[:, X], edge[:, X], edge[:, Y])]
+            lines[guide.axis].append(line)
         inside = self._keep_distance(_stack(lines[Z]), boundary, True)
         others = self._keep_distance(_stack(lines[Y]), boundary, True)
         inside = np.concatenate((inside, self._keep_distance(others, inside)))

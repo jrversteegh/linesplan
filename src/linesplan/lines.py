@@ -624,6 +624,38 @@ class DeckLine(Curve):
         self._scale_points((1, factor, factor))
 
 
+class Gunwale(Curve):
+    """Top of the bulwark: a curve with [x, y, z] points above the deck line
+
+    The bulwark is the wall between the edge of the deck and this line. The gunwale can
+    be shorter than the deck line. In that case, there's only a bulwark below it."""
+
+    def __init__(self, points=(), width=0.2, bulwark_thickness=0.1):
+        """Create gunwale
+
+        :param width: Width of the flat top of the bulwark, from the points towards the
+            center line
+        :param bulwark_thickness: Thickness of the bulwark below the gunwale
+        """
+        super().__init__(points)
+        self.width = float(width)
+        self.bulwark_thickness = float(bulwark_thickness)
+
+    @property
+    def xyz(self):
+        """Coordinates of all points"""
+        return self.coordinates
+
+    def scale(self, factor):
+        """Scale the gunwale, its width and the thickness of the bulwark
+
+        :param factor: Factor to scale y and z
+        """
+        self._scale_points((1, factor, factor))
+        self.width *= factor
+        self.bulwark_thickness *= factor
+
+
 def get_branch(values):
     """Get indices of the part of a line between its lowest and highest value
 
@@ -696,12 +728,15 @@ class Lines:
      - The deck line runs from the stern to the stem, where it ends at the center line.
        Like the center line, it can refer to frames.
 
+    The optional gunwale is above the deck line. The surface between these is the bulwark.
+
     Waterlines and verticals are in order of their distance from the base line and the
     center line."""
 
     center_line: Vertical = None
     transom: Line = None
     deck_line: DeckLine = None
+    gunwale: Gunwale = None
     chines: list[Line] = None
 
     def __init__(self, *args, **kwargs):
@@ -836,6 +871,8 @@ class Lines:
             self.center_line.scale(factor)
         if self.deck_line:
             self.deck_line.scale(factor)
+        if self.gunwale:
+            self.gunwale.scale(factor)
         for curve in self.waterlines + self.verticals:
             curve.scale(factor)
         if self.transom:
@@ -895,6 +932,12 @@ def load_lines_plan(filename):
                 curve.splines = _load_splines(c)
                 curve.update_from_splines()
                 getattr(result, name).append(curve)
+        if "gunwale" in data:
+            gunwale = data["gunwale"]
+            result.gunwale = Gunwale(
+                gunwale["points"], gunwale["width"], gunwale["bulwark_thickness"]
+            )
+            result.gunwale.chines = gunwale["chines"]
         if "transom" in data:
             result.transom = Line(data["transom"]["xyz"])
             result.transom.chines = data["transom"]["chines"]
@@ -1017,7 +1060,7 @@ def save_lines_plan(lines, filename):
     """
     data = {"name": lines.name, "frames": []}
     has_curves = lines.center_line or lines.transom or lines.deck_line
-    has_curves = has_curves or lines.waterlines or lines.verticals
+    has_curves = has_curves or lines.gunwale or lines.waterlines or lines.verticals
     if has_curves or any(frame.splines for frame in lines.frames):
         data = {"version": FORMAT_VERSION, **data}
     for frame in lines.frames:
@@ -1037,6 +1080,12 @@ def save_lines_plan(lines, filename):
                 {axis: getattr(curve, axis), **_save_curve(curve, indices)}
                 for curve in curves
             ]
+    if lines.gunwale:
+        data["gunwale"] = {
+            "width": lines.gunwale.width,
+            "bulwark_thickness": lines.gunwale.bulwark_thickness,
+            **_save_curve(lines.gunwale, indices),
+        }
     if lines.transom:
         data["transom"] = {"xyz": lines.transom.xyz, "chines": lines.transom.chines}
     s = json.dumps(data, indent=2)

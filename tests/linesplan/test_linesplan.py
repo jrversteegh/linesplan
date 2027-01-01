@@ -382,6 +382,28 @@ class TestCrossings(unittest.TestCase):
         deck_line.scale(2)
         self.assertEqual([[2, 3, 5], [3, 0, 14]], deck_line.xyz[2:])
 
+    def test_gunwale(self):
+        points = [[0, 1, 3], [1, 2, 3.2], [2, 1, 3.5], [2, 0, 3.5]]
+        lines = Lines()
+        lines.gunwale = Gunwale(points, 0.2, 0.08)
+        lines.gunwale.chines = [2]
+        self.assertEqual(points, lines.gunwale.xyz)
+        self.assertEqual(2, len(lines.gunwale.get_splines()))
+        filename = scriptdir / "../output/gunwale.json"
+        lines.save(filename)
+        loaded = load_lines_plan(filename).gunwale
+        self.assertEqual(points, loaded.points)
+        self.assertEqual([2], loaded.chines)
+        self.assertEqual((0.2, 0.08), (loaded.width, loaded.bulwark_thickness))
+        lines.scale(2)
+        self.assertEqual([1, 4, 6.4], lines.gunwale.xyz[1])
+        self.assertEqual(0.4, lines.gunwale.width)
+        self.assertEqual(0.16, lines.gunwale.bulwark_thickness)
+        # It's optional
+        lines.gunwale = None
+        lines.save(filename)
+        self.assertIsNone(load_lines_plan(filename).gunwale)
+
     def test_no_crossing(self):
         self.assertRaises(ValueError, lambda: Vertical(self.frames, y=3.5).xz)
         self.assertRaises(ValueError, lambda: Waterline(self.frames, z=-1).xy)

@@ -10,7 +10,7 @@ pg = pytest.importorskip("pyqtgraph")
 
 from pyqtgraph.Qt import QtCore, QtTest
 
-from linesplan import BSpline, Frame, Lines, Vertical, Waterline
+from linesplan import BSpline, Frame, Gunwale, Lines, Vertical, Waterline
 from linesplan_editor.control import get_control_points, move_control_point
 from linesplan_editor.curvature import get_curvature
 from linesplan_editor.plan_view import PlanViews
@@ -306,6 +306,19 @@ class TestPlanViews(unittest.TestCase):
                 self.view._on_dragged(1, 7.0, 7.0)
                 expected = (1, 1.0, 7.0)
                 self.assertEqual(expected, dragged[-1])
+
+    def test_gunwale(self):
+        self.assertTrue(all(len(c.getData()[0]) == 0 for c in self.view._end_curves))
+        self.lines.gunwale = Gunwale([[0, 1, 4], [3, 2, 5]])
+        self.views.set_lines(self.lines)
+        for tile, expected in zip(
+            self.views.tiles, ([[], []], [[0, 3], [4, 5]], [[0, 3], [1, 2]])
+        ):
+            tile.click()
+            data = self.view._end_curves[3].getData()
+            np.testing.assert_allclose(
+                [[v[0], v[-1]] if len(v) else [] for v in data], expected
+            )
 
     def test_sections(self):
         self.lines.add_waterline(Waterline([[0, 1], [3, 2]], 1.5))

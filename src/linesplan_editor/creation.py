@@ -25,7 +25,7 @@ def get_skin(lines):
     try:
         length = lines.frames[-1].x - lines.frames[0].x if lines.frames else 0.0
         skin = Skin(lines, length / ROW_COUNT_CHECK)
-        skin.get_patches()
+        skin.get_patches(has_bulwark=False)
         skin.row_distance = length / ROW_COUNT
         return skin
     except ValueError:

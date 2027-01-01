@@ -108,7 +108,7 @@ class TestStl(unittest.TestCase):
         self.assertGreater(np.sum(a * np.cross(b, c)), 0)  # Faces point outwards
 
     def test_tally_ho(self):
-        self.check_stl("tally_ho", [285.9, 78.6, 72.1])
+        self.check_stl("tally_ho", [287.8, 78.6, 79.4])
 
     def test_grendel(self):
         self.check_stl("grendel_sailer", [178.0, 51.0, 28.6])

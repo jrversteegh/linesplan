@@ -6,7 +6,7 @@ import pytest
 
 pytest.importorskip("linesplan_editor.creation")
 
-from linesplan import Lines, Skin, Waterline, load_lines_plan
+from linesplan import Gunwale, Lines, Skin, Waterline, load_lines_plan
 from linesplan.lines import line_distance
 from linesplan_editor.creation import (
     create_frame,
@@ -77,6 +77,15 @@ class TestFit(unittest.TestCase):
             np.testing.assert_allclose(corners, expected, atol=2e-3)
         # Before the first frame is just the transom
         self.assertRaises(ValueError, create_frame, self.lines, -0.2, 20)
+
+    def test_gunwale(self):
+        """New objects follow the hull, also when the gunwale is wrong"""
+        lines = load_lines_plan(scriptdir / "../data/grendel_sailer.json")
+        lines.fit_splines()
+        expected, _ = create_frame(lines, 4.5, 20)
+        lines.gunwale = Gunwale([[0, 1, -1], [8, 1, -1]])
+        frame, _ = create_frame(lines, 4.5, 20)
+        self.assertEqual(expected.yz, frame.yz)
 
     def test_curves(self):
         frames = self.lines.frames[12:30:6]

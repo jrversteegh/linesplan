@@ -304,7 +304,7 @@ class PlanView(pg.PlotWidget):
         ]
         for i, curve in enumerate(self._curves):
             curve.sigClicked.connect(lambda *_, i=i: self._on_line_clicked(i))
-        self._end_curves = [pg.PlotCurveItem(pen=END_PEN) for _ in range(3)]
+        self._end_curves = [pg.PlotCurveItem(pen=END_PEN) for _ in range(4)]
         for curve in self._curves + self._end_curves:
             self.addItem(curve)
         self._update()
@@ -595,8 +595,8 @@ class PlanViews(QtWidgets.QWidget):
 
 
 def _get_end_lines(lines):
-    """Get 3D points of the center line, transom and deck line. None if there is none"""
-    result = [None, None, None]
+    """Get 3D points of center line, transom, deck line and gunwale. None without it"""
+    result = [None, None, None, None]
     if lines.center_line:
         xz = np.array(lines.center_line.to_line())
         result[0] = np.insert(xz, 1, lines.center_line.y, axis=1)
@@ -604,4 +604,6 @@ def _get_end_lines(lines):
         result[1] = np.array(lines.transom.xyz)
     if lines.deck_line:
         result[2] = np.array(lines.deck_line.to_line())
+    if lines.gunwale:
+        result[3] = np.array(lines.gunwale.to_line())
     return result

@@ -10,6 +10,7 @@ from .lines import (
     DeckLine,
     Frame,
     FrameTop,
+    Gunwale,
     Line,
     Lines,
     Vertical,
