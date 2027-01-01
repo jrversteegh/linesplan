@@ -1,6 +1,7 @@
 import os
 import unittest
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -9,7 +10,7 @@ pg = pytest.importorskip("pyqtgraph")
 
 from pyqtgraph.Qt import QtCore, QtTest
 
-from linesplan import BSpline, Frame, Lines
+from linesplan import BSpline, Frame, Lines, Vertical, Waterline
 from linesplan_editor.control import get_control_points, move_control_point
 from linesplan_editor.curvature import get_curvature
 from linesplan_editor.plan_view import PlanViews
@@ -259,6 +260,29 @@ class TestPlanViews(unittest.TestCase):
         self.assertEqual([0], clicked)
         self.select(1)
         self.assertEqual([], get_dots())
+
+    def test_sections(self):
+        self.lines.add_waterline(Waterline([[0, 1], [3, 2]], 1.5))
+        self.lines.add_vertical(Vertical([[0, 1], [3, 2]], 0.5))
+        self.views.set_lines(self.lines)
+        waterline, vertical = self.view._section_curves
+        for tile, expected in zip(
+            self.views.tiles,
+            (
+                (([-2, 2], [1.5, 1.5]), ([-0.5, 0.5], [1, 2])),
+                (([0, 3], [1.5, 1.5]), ([0, 3], [1, 2])),
+                (([0, 3], [1, 2]), ([0, 3], [0.5, 0.5])),
+            ),
+        ):
+            tile.click()
+            for curve, limits in zip((waterline, vertical), expected):
+                data = curve.getData()
+                for values, (low, high) in zip(data, limits):
+                    self.assertAlmostEqual(low, np.nanmin(values))
+                    self.assertAlmostEqual(high, np.nanmax(values))
+                # Only a vertical has a gap at the center line
+                has_gap = curve is vertical and tile is self.views.tiles[0]
+                self.assertEqual(has_gap, bool(np.isnan(data[0]).any()))
 
     def test_curvature_view(self):
         view = self.views.curvature_view

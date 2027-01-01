@@ -345,13 +345,16 @@ class TestActions(WindowTestCase):
         self.assertEqual(dots, [(-y, z) for y, z in self.window._point_frames[20].yz])
         return get_control_points(frame), dots, self.is_enabled()
 
+    def get_visible(self):
+        return [name for name, action in self.actions.items() if action.isVisible()]
+
     def is_enabled(self):
-        enabled = {action.isEnabled() for action in self.actions.values()}
+        enabled = {self.actions[name].isEnabled() for name in ("Spline", "Adjust")}
         self.assertEqual(1, len(enabled))
         return enabled.pop()
 
     def test_availability(self):
-        self.assertEqual(["Spline", "Adjust"], list(self.actions))
+        self.assertEqual(["Spline", "Adjust"], self.get_visible())
         self.assertFalse(self.is_enabled())
         self.move()
         self.assertTrue(self.is_enabled())
@@ -361,7 +364,7 @@ class TestActions(WindowTestCase):
         self.window.select(20)
         self.assertTrue(self.is_enabled())
         self.window.select(None)
-        self.assertFalse(any(a.isVisible() for a in self.actions.values()))
+        self.assertEqual(["Add"], self.get_visible())
         self.window.open_file(scriptdir / "../data/tally_ho.json")
         self.window.select(20)
         self.assertFalse(self.is_enabled())
@@ -407,6 +410,118 @@ class TestActions(WindowTestCase):
             self.window.select(None)
             stack.redo()
             self.assertEqual(state, self.get_state())
+
+
+class TestAdd(WindowTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.window = Window()
+        self.window.show()
+        self.errors = []
+        self.window._show_error = self.errors.append
+
+    def tearDown(self):
+        self.window._undo_stack.setClean()
+        self.window.close()
+
+    def get_counts(self):
+        lines = self.window._lines
+        lists = (lines.frames, lines.waterlines, lines.verticals)
+        self.assertEqual(len(lines.frames), len(self.window._point_frames))
+        return [len(items) for items in lists]
+
+    def get_add_action(self):
+        actions = self.window._action_panel.actions()
+        return next(action for action in actions if action.text() == "Add")
+
+    def test_new(self):
+        window = self.window
+        self.assertTrue(self.get_add_action().isEnabled())
+        self.assertFalse(window._save_action.isEnabled())
+        for i, (axis, offset) in enumerate(
+            (("X", 4), ("X", 0), ("Z", 0.5), ("Y", 0.5), ("X", 2))
+        ):
+            window._plan_views.tiles["XYZ".index(axis)].click()
+            window.add(axis, offset, 5)
+            self.assertEqual(i + 1, sum(self.get_counts()))
+        self.assertEqual([3, 1, 1], self.get_counts())
+        self.assertEqual([0, 2, 4], [frame.x for frame in window._lines.frames])
+        self.assertIsNotNone(window._skin)
+        self.assertTrue(window.isWindowModified())
+        window.select(1)
+        self.assertFalse(self.get_add_action().isVisible())
+        self.assertEqual(5, len(window._plan_views.main_view._frame_points))
+        window.select(None)
+        self.assertTrue(self.get_add_action().isVisible())
+        # Saves to a new file
+        filename = self.path.parent.parent / "new.json"
+        with mock.patch.object(
+            QtWidgets.QFileDialog, "getSaveFileName", return_value=(str(filename), "")
+        ):
+            window.save()
+        window.open_file(filename)
+        self.assertEqual([3, 1, 1], self.get_counts())
+        self.assertEqual([], self.errors)
+
+    def test_undo(self):
+        window = self.window
+        window.open_file(scriptdir / "../data/tally_ho.json")
+        points = window._lines.center_line.points[:]
+        window.add("X", 1.0, 20)
+        window.add("Z", 1.5, 10)
+        self.assertEqual([46, 1, 0], self.get_counts())
+        self.assertEqual(len(points) + 2, len(window._lines.center_line))
+        # An edit of a frame after the new one
+        window.select(20)
+        window._on_drag_started()
+        window._on_point_dragged(5, 1.0, 1.0)
+        window._on_drag_finished()
+        frame = window._lines.frames[20]
+        line = frame.yz
+        while window._undo_stack.canUndo():
+            window._undo_stack.undo()
+        self.assertEqual([45, 0, 0], self.get_counts())
+        self.assertEqual(points, window._lines.center_line.points)
+        self.assertNotEqual(line, frame.yz)
+        while window._undo_stack.canRedo():
+            window._undo_stack.redo()
+        self.assertEqual([46, 1, 0], self.get_counts())
+        self.assertIs(frame, window._lines.frames[20])
+        self.assertEqual(line, frame.yz)
+
+    def test_impossible(self):
+        window = self.window
+        window.open_file(scriptdir / "../data/grendel_sailer.json")
+        for axis, offset in (("X", 0.0), ("Y", 5), ("Z", 9)):
+            window.add(axis, offset, 10)
+            self.assertEqual(1, len(self.errors))
+            self.errors.clear()
+        self.assertEqual([21, 0, 0], self.get_counts())
+        self.assertEqual(0, window._undo_stack.count())
+
+    def test_dialog(self):
+        window = self.window
+        for i, (axis, title) in enumerate(
+            (("X", "Add frame"), ("Y", "Add vertical"), ("Z", "Add waterline"))
+        ):
+            window._plan_views.tiles[i].click()
+            for is_accepted in (False, True):
+
+                def answer():
+                    dialog = QtWidgets.QApplication.activeModalWidget()
+                    self.assertEqual(title, dialog.windowTitle())
+                    dialog.offset_box.setValue(0.7)
+                    dialog.count_box.setValue(4)
+                    dialog.accept() if is_accepted else dialog.reject()
+
+                with mock.patch.object(window, "add") as add:
+                    QtCore.QTimer.singleShot(50, answer)
+                    self.get_add_action().trigger()
+                if is_accepted:
+                    add.assert_called_once_with(axis, 0.7, 4)
+                else:
+                    add.assert_not_called()
 
 
 if __name__ == "__main__":

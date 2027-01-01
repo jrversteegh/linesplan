@@ -10,8 +10,8 @@ from scipy import interpolate
 from scipy.integrate import simpson, trapezoid
 from scipy.optimize import newton_krylov
 
-# Version of the file format. Files without splines, center line and transom are saved
-# as version 1, which has no version key.
+# Version of the file format. Files with just frames without splines are saved as version
+# 1, which has no version key.
 FORMAT_VERSION = 2
 
 
@@ -644,7 +644,10 @@ class Lines:
        top. It has the same sections as the first frame, but doesn't have to be in a
        plane.
      - The deck line runs from the stern to the stem, where it ends at the center line.
-       Like the center line, it can refer to frames."""
+       Like the center line, it can refer to frames.
+
+    Waterlines and verticals are in order of their distance from the base line and the
+    center line."""
 
     center_line: Vertical = None
     transom: Line = None
@@ -654,7 +657,47 @@ class Lines:
     def __init__(self, *args, **kwargs):
         super().__init__()
         self.frames = []
+        self.waterlines = []
+        self.verticals = []
         self.name = ""
+
+    def add_frame(self, frame):
+        """Add a frame in order of x position
+
+        When the center line and the deck line refer to frames, they also get references
+        to this frame.
+
+        :raises ValueError: When there already is a frame at this position
+        """
+        index = _insert_in_order(self.frames, frame, "x")
+        before = self.frames[index - 1] if index > 0 else None
+        after = self.frames[index + 1] if index + 1 < len(self.frames) else None
+        if self.center_line:
+            points = self.center_line.points
+            tops = [i for i, p in enumerate(points) if isinstance(p, FrameTop)]
+            stem = len(points) - 1
+            if tops:
+                stem = max([c for c in self.center_line.chines if c < tops[0]] or [0])
+                # From stem to stern, so the frames are in opposite order
+                top = FrameTop(frame)
+                _add_reference(self.center_line, top, after, before, stem, None)
+            _add_reference(self.center_line, frame, before, after, 0, stem)
+        if self.deck_line:
+            _add_reference(self.deck_line, frame, before, after, 0, None)
+
+    def add_waterline(self, waterline):
+        """Add a waterline in order of height
+
+        :raises ValueError: When there already is a waterline at this height
+        """
+        _insert_in_order(self.waterlines, waterline, "z")
+
+    def add_vertical(self, vertical):
+        """Add a vertical in order of distance from the center line
+
+        :raises ValueError: When there already is a vertical at this distance
+        """
+        _insert_in_order(self.verticals, vertical, "y")
 
     def close_frames(self, margin=5e-3):
         """Close frames that have an open top (i.e. no deck)
@@ -725,6 +768,8 @@ class Lines:
             self.center_line.scale(factor)
         if self.deck_line:
             self.deck_line.scale(factor)
+        for curve in self.waterlines + self.verticals:
+            curve.scale(factor)
         if self.transom:
             self.transom.xyz = [
                 [x, y * factor, z * factor] for x, y, z in self.transom.xyz
@@ -771,10 +816,71 @@ def load_lines_plan(filename):
                 curve = cls(points)
                 curve.chines = data[name]["chines"]
                 setattr(result, name, curve)
+        for name, axis, cls in (
+            ("waterlines", "z", Waterline),
+            ("verticals", "y", Vertical),
+        ):
+            for c in data.get(name, []):
+                points = [
+                    _load_reference(p, result.frames) if isinstance(p, dict) else p
+                    for p in c["points"]
+                ]
+                curve = cls(points, c[axis])
+                curve.chines = c["chines"]
+                getattr(result, name).append(curve)
         if "transom" in data:
             result.transom = Line(data["transom"]["xyz"])
             result.transom.chines = data["transom"]["chines"]
     return result
+
+
+def _insert_in_order(items, item, name):
+    """Insert item in a list that is sorted by the attribute with the name
+
+    :return: Index of the item
+    """
+    values = [getattr(i, name) for i in items]
+    value = getattr(item, name)
+    if any(abs(v - value) < 1e-6 for v in values):
+        raise ValueError(f"There already is a {type(item).__name__.lower()} at {value}")
+    index = bisect_left(values, value)
+    items.insert(index, item)
+    return index
+
+
+def _add_reference(curve, reference, before, after, first, last):
+    """Add reference to a frame between the references to the adjacent frames
+
+    :param reference: Frame or `FrameTop`
+    :param before: Frame of the previous reference or None
+    :param after: Frame of the next reference or None
+    :param first: Index where to start without previous frame
+    :param last: Index where to end without next frame. None for the last point
+    """
+    is_top = isinstance(reference, FrameTop)
+    if not any(isinstance(p, type(reference)) for p in curve.points):
+        return
+    x = (reference.frame if is_top else reference).x
+
+    def find(frame, default):
+        for i, point in enumerate(curve.points):
+            if isinstance(point, FrameTop) == is_top:
+                if frame and (point.frame if is_top else point) is frame:
+                    return i
+        return default
+
+    first = find(before, first)
+    last = find(after, len(curve) - 1 if last is None else last)
+    xs = [point[0] for point in curve.coordinates]
+    indices = range(first, last)
+    for i in indices if before else reversed(indices):
+        for j in (i, i + 1):
+            if abs(xs[j] - x) < 1e-6 and not isinstance(curve.points[j], Frame):
+                curve.points[j] = reference
+                return
+        if min(xs[i : i + 2]) <= x <= max(xs[i : i + 2]):
+            curve.insert(i + 1, reference)
+            return
 
 
 def _load_reference(point, frames):
@@ -796,6 +902,16 @@ def _save_reference(point, coordinates, indices):
     return {"frame": index, "top": True} if is_top else {"frame": index}
 
 
+def _save_curve(curve, indices):
+    return {
+        "points": [
+            _save_reference(point, coordinates, indices)
+            for point, coordinates in zip(curve.points, curve.coordinates)
+        ],
+        "chines": curve.chines,
+    }
+
+
 def save_lines_plan(lines, filename):
     """Save linesplan to file in dedicated format
 
@@ -804,8 +920,9 @@ def save_lines_plan(lines, filename):
     :param filename: Filename to save the lines to
     """
     data = {"name": lines.name, "frames": []}
-    has_ends = lines.center_line or lines.transom or lines.deck_line
-    if has_ends or any(frame.splines for frame in lines.frames):
+    has_curves = lines.center_line or lines.transom or lines.deck_line
+    has_curves = has_curves or lines.waterlines or lines.verticals
+    if has_curves or any(frame.splines for frame in lines.frames):
         data = {"version": FORMAT_VERSION, **data}
     for frame in lines.frames:
         frame.update_from_splines()
@@ -821,13 +938,14 @@ def save_lines_plan(lines, filename):
     for name in ("center_line", "deck_line"):
         curve = getattr(lines, name)
         if curve:
-            data[name] = {
-                "points": [
-                    _save_reference(point, coordinates, indices)
-                    for point, coordinates in zip(curve.points, curve.coordinates)
-                ],
-                "chines": curve.chines,
-            }
+            data[name] = _save_curve(curve, indices)
+    for name, axis in (("waterlines", "z"), ("verticals", "y")):
+        curves = getattr(lines, name)
+        if curves:
+            data[name] = [
+                {axis: getattr(curve, axis), **_save_curve(curve, indices)}
+                for curve in curves
+            ]
     if lines.transom:
         data["transom"] = {"xyz": lines.transom.xyz, "chines": lines.transom.chines}
     s = json.dumps(data, indent=2)

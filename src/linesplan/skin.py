@@ -4,7 +4,7 @@ import numpy as np
 from scipy import interpolate
 from scipy.spatial import cKDTree
 
-from .lines import Vertical, Waterline, get_branch
+from .lines import Frame, Vertical, Waterline, get_branch
 from .triangulation import triangulate
 
 X, Y, Z = range(3)
@@ -129,6 +129,69 @@ class Skin:
         :return: List of tuples of arrays: points and triangles, which are three indices
             of points, counterclockwise when viewed from the outside
         """
+        sections, ends = self._get_patches()
+        return [*sections.values(), *ends]
+
+    def get_frame(self, x):
+        """Get a frame by cutting the surface
+
+        It has the same number of chines as the other frames and as many points as
+        necessary to follow the surface.
+
+        :param x: Position, which can't be that of a frame
+        :raises ValueError: When a section of the frame would be missing
+        """
+        sections, _ = self._get_patches()
+        nearest = self.lines.frames[int(np.argmin(np.abs(self._frame_xs - x)))]
+        points, result = _to_3d(nearest), Frame(x=x)
+        lines = self._split(points, nearest.chines)
+        for i in range(len(nearest.chines) + 1):
+            # Before the sections of the frames, there can be a flat bottom
+            i += self._is_open[0]
+            line = lines[i]
+            cut = _cut([sections[i]] if i in sections else [], X, x)[:, Y:]
+            if len(cut) < 2:
+                raise ValueError(f"Surface can't be cut at x={x}")
+            # In the same direction as the section of the nearest frame
+            ends = line[[0, -1], Y:]
+            distance, opposite = (
+                np.linalg.norm(points[[0, -1]] - ends) for points in (cut, cut[::-1])
+            )
+            if opposite < distance:
+                cut = cut[::-1]
+            if result.yz:
+                result.chines.append(len(result.yz) - 1)
+            result.yz += cut[1 if result.yz else 0 :].tolist()
+        return result
+
+    def get_waterline(self, z):
+        """Get a waterline by cutting the surface without the deck
+
+        :param z: Height
+        :raises ValueError: When the surface doesn't reach this height
+        """
+        return Waterline(self._cut_side(Z, z)[:, [X, Y]].tolist(), z)
+
+    def get_vertical(self, y):
+        """Get a vertical by cutting the surface without the deck
+
+        :param y: Distance from the center line
+        :raises ValueError: When the surface isn't this wide
+        """
+        return Vertical(self._cut_side(Y, y)[:, [X, Z]].tolist(), y)
+
+    def _cut_side(self, axis, level):
+        sections, _ = self._get_patches()
+        has_deck = self._is_open[1] or self.lines.frames[0].chines
+        last = len(self.lines.frames[0].chines) + sum(self._is_open)
+        patches = [p for i, p in sections.items() if i != last or not has_deck]
+        cut = _cut(patches, axis, level)
+        if len(cut) < 2:
+            raise ValueError(f"Surface doesn't reach {'xyz'[axis]}={level}")
+        return cut if cut[0, X] <= cut[-1, X] else cut[::-1]
+
+    def _get_patches(self):
+        """Get patches of the sections by index and a list with those of flat ends"""
         self._bottom, self._deck = None, None
         if self.lines.center_line:
             self._bottom, self._deck = self.lines.center_line.split_deck()
@@ -149,7 +212,7 @@ class Skin:
 
         sides = [self._sample(edges[:, i]) for i in range(edges.shape[1])]
         samples = [[self._sample(line) for line in end] for end in ends]
-        result = []
+        sections, flat_ends = {}, []
         for i in range(len(frames[0])):
             boundary = _join(
                 sides[i], samples[1][i], sides[i + 1][::-1], samples[0][i][::-1]
@@ -159,7 +222,7 @@ class Skin:
             lines = [frame[i] for frame in frames]
             pair = edges[:, [i, i + 1]]
             if all(len(line) == 2 for line in lines):
-                result.append(self._get_straight_patch(boundary, pair))
+                sections[i] = self._get_straight_patch(boundary, pair)
             else:
                 rows = frame_rows
                 if rows[0] > 0:
@@ -167,14 +230,13 @@ class Skin:
                 if rows[-1] < len(edges) - 1:
                     lines, rows = [*lines, ends[1][i]], [*rows, len(edges) - 1]
                 is_frame = [row in frame_rows for row in rows]
-                patch = self._get_patch(boundary, pair, lines, rows, is_frame)
-                result.append(patch)
+                sections[i] = self._get_patch(boundary, pair, lines, rows, is_frame)
         for end, lines, direction in zip(ends, samples, (-1, 1)):
             outline = _join(*end)
             y, z = outline[:, Y], outline[:, Z]
             if abs(np.sum(y * np.roll(z, -1) - z * np.roll(y, -1))) > 1e-6:
-                result.append(self._get_flat_end(outline, _join(*lines), direction))
-        return result
+                flat_ends.append(self._get_flat_end(outline, _join(*lines), direction))
+        return sections, flat_ends
 
     def _split(self, points, chines):
         """Split points into sections. Adds a flat bottom and deck when there is none"""
@@ -751,6 +813,49 @@ class _Crossings:
             ends = (branch[0], branch[-1])
             last = len(lines[i]) - 1
             self.edges.append([k for k, end in enumerate((0, last)) if end in ends])
+
+
+def _cut(patches, axis, level):
+    """Get the longest line on which patches cross a plane
+
+    :param patches: List of tuples with points and triangles
+    :param axis: Axis perpendicular to the plane
+    :param level: Position of the plane on the axis
+    :return: Array with points, which is empty when the patches don't cross the plane
+    """
+    if not patches:
+        return np.empty((0, 3))
+    counts = np.cumsum([0] + [len(points) for points, _ in patches])
+    points, index = np.unique(
+        np.concatenate([p for p, _ in patches]) + 0.0, axis=0, return_inverse=True
+    )
+    triangles = [t + count for (_, t), count in zip(patches, counts)]
+    triangles = index.reshape(-1)[np.concatenate(triangles)]
+    above = points[:, axis] >= level
+    # A triangle links the two edges on which it crosses the plane
+    links = {}
+    for triangle in triangles[np.ptp(above[triangles].astype(int), axis=1) > 0]:
+        edges = [
+            (int(min(i, j)), int(max(i, j)))
+            for i, j in zip(triangle, np.roll(triangle, 1))
+            if above[i] != above[j]
+        ]
+        for edge, other in (edges, edges[::-1]):
+            links.setdefault(edge, []).append(other)
+    lines = []
+    while links:
+        edge = next((e for e, others in links.items() if len(others) == 1), None)
+        edge = next(iter(links)) if edge is None else edge
+        line = []
+        while edge is not None:
+            line.append(edge)
+            edge = next((e for e in links.pop(edge) if e in links), None)
+        start, end = points[np.array(line).T]
+        fractions = (level - start[:, axis]) / (end - start)[:, axis]
+        line = start + (end - start) * fractions[:, None]
+        is_new = np.linalg.norm(np.diff(line, axis=0), axis=1) > 1e-9
+        lines.append(line[np.concatenate(([True], is_new))])
+    return max(lines, key=lambda line: _get_distances(line)[-1], default=points[:0])
 
 
 def _to_3d(frame):

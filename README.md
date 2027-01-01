@@ -29,6 +29,11 @@ panel next to the 2D view has two actions for a frame that was changed: "Spline"
 the splines to these points again and "Adjust" moves the points to the nearest points on
 the splines. The view menu sets the side on which the panel is.
 
+When no frame is selected, the action "Add" adds an object at a distance that you provide:
+a frame when looking along the X axis, a vertical along the Y axis and a waterline along
+the Z axis. It follows the hull when there is one. Otherwise, it's a straight line. Start
+the editor without a file to make a new lines plan.
+
 The editor keeps the sizes of its window and views in `editor.json` in the configuration
 directory of the user, which is `~/.config/linesplan` on Linux.
 

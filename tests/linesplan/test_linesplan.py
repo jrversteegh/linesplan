@@ -211,6 +211,59 @@ class TestCenterLine(unittest.TestCase):
         self.lines.scale(2)
         self.assertEqual([[x, 2 * z] for x, z in deck], center_line.xz[6:])
 
+    def test_add_frame(self):
+        self.close()
+        center_line, frames = self.lines.center_line, self.lines.frames
+        self.lines.deck_line = DeckLine([[-1, 1, 2], *frames, [3.5, 0, 2]])
+        for x, bottom, top, deck in ((1.5, 4, 10, 3), (3.2, 7, 9, 6), (-0.5, 1, 16, 1)):
+            with self.subTest(x=x):
+                frame = Frame([[0.0, 0.2], [1.0, 2.0]], x=x)
+                self.lines.add_frame(frame)
+                self.assertEqual(sorted(f.x for f in frames), [f.x for f in frames])
+                self.assertIn(frame, frames)
+                self.assertIs(frame, center_line.points[bottom])
+                self.assertIs(frame, center_line.points[top].frame)
+                self.assertIs(frame, self.lines.deck_line.points[deck])
+        self.assertEqual([3, 9], center_line.chines)
+        self.assertEqual([0.9, 0.1], center_line.xz[3])
+        self.assertRaises(ValueError, self.lines.add_frame, Frame(x=1.5))
+        self.assertEqual(7, len(frames))
+        # A point at the same position becomes the reference
+        count = len(center_line)
+        frame = Frame([[0.0, 0.1], [1.0, 2.0]], x=0.9)
+        self.lines.add_frame(frame)
+        self.assertIs(frame, center_line.points[3])
+        self.assertEqual(count + 1, len(center_line))  # Just the top
+
+    def test_add_frame_without_references(self):
+        points = [[-1, 2], [0, 1], [3, 1], [3.5, 2]]
+        self.lines.center_line = Vertical(points)
+        self.lines.add_frame(Frame([[0.0, 0.2], [1.0, 2.0]], x=1.5))
+        self.assertEqual(points, self.lines.center_line.points)
+
+    def test_waterlines_verticals(self):
+        f1, f2, *_ = self.lines.frames
+        for z in (0.5, 1.5, 1.0):
+            self.lines.add_waterline(Waterline([[0, 1], [1, 2], [2, 1]], z))
+        self.lines.add_vertical(Vertical([[-1, 1], f1, f2], 0.5))
+        self.assertEqual([0.5, 1, 1.5], [w.z for w in self.lines.waterlines])
+        waterline = Waterline([], 1.0)
+        self.assertRaises(ValueError, self.lines.add_waterline, waterline)
+        self.lines.waterlines[0].chines = [1]
+        filename = scriptdir / "../output/waterlines.json"
+        self.lines.save(filename)
+        loaded = load_lines_plan(filename)
+        self.assertEqual([0.5, 1, 1.5], [w.z for w in loaded.waterlines])
+        self.assertEqual([[0, 1], [1, 2], [2, 1]], loaded.waterlines[0].points)
+        self.assertEqual([1], loaded.waterlines[0].chines)
+        (vertical,) = loaded.verticals
+        self.assertEqual(0.5, vertical.y)
+        self.assertEqual([[-1, 1], *loaded.frames[:2]], vertical.points)
+        loaded.scale(2)
+        self.assertEqual([1, 2, 3], [w.z for w in loaded.waterlines])
+        self.assertEqual([[0, 2], [1, 4], [2, 2]], loaded.waterlines[0].points)
+        self.assertEqual(1, vertical.y)
+
     def test_no_deck(self):
         bottom, deck = self.lines.center_line.split_deck()
         self.assertEqual(self.lines.center_line.xz, bottom.xz)

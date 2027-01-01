@@ -149,7 +149,7 @@ class PlanView(pg.PlotWidget):
 
     The view along the X axis is the body plan, with the aft frames on the left and the
     forward frames on the right. The other views also show the lines at the ends of the
-    hull."""
+    hull. All views show the waterlines and verticals."""
 
     frame_clicked = QtCore.Signal(int)
     drag_started = QtCore.Signal()
@@ -165,6 +165,7 @@ class PlanView(pg.PlotWidget):
         self._lines = None
         self._curves = []
         self._end_curves = []
+        self._section_curves = []  # Waterlines and verticals
         self._selected = None
         self._points = []
         self._frame_points = []
@@ -184,6 +185,11 @@ class PlanView(pg.PlotWidget):
         self.addItem(self._frame_points_item)
 
     @property
+    def axis(self):
+        """Axis to look along"""
+        return self._axis
+
+    @property
     def selected_point(self):
         """Index of the selected control point or None"""
         return self._control_points.selected
@@ -199,6 +205,8 @@ class PlanView(pg.PlotWidget):
     def _project(self, index, yz):
         """Get points of a frame as shown in this view"""
         yz = np.asarray(yz, dtype=float).reshape(-1, 2)
+        if len(yz) == 0:
+            return yz
         if self._axis == "X":
             return yz * [self._get_side(index), 1.0]
         xs = np.full(len(yz), self._lines.frames[index].x)
@@ -276,7 +284,7 @@ class PlanView(pg.PlotWidget):
 
     def set_lines(self, lines):
         """Show another lines plan"""
-        for curve in self._curves + self._end_curves:
+        for curve in self._curves + self._end_curves + self._section_curves:
             self.removeItem(curve)
         self._lines = lines
         self._selected = None
@@ -289,7 +297,11 @@ class PlanView(pg.PlotWidget):
             curve.sigClicked.connect(lambda *_, i=i: self._on_frame_clicked(i))
             self.addItem(curve)
         self._end_curves = [pg.PlotCurveItem(pen=LINE_PEN) for _ in range(3)]
-        for curve in self._end_curves:
+        count = len(lines.waterlines) + len(lines.verticals)
+        self._section_curves = [
+            pg.PlotCurveItem(pen=FRAME_PEN, connect="finite") for _ in range(count)
+        ]
+        for curve in self._end_curves + self._section_curves:
             self.addItem(curve)
         self._update()
 
@@ -297,6 +309,7 @@ class PlanView(pg.PlotWidget):
         for i in range(len(self._curves)):
             self._update_curve(i)
         self._update_end_curves()
+        self._update_section_curves()
         self._control_points.set_points(
             self._project(self._selected or 0, self._points)
         )
@@ -318,6 +331,16 @@ class PlanView(pg.PlotWidget):
                 curve.setData([], [])
             else:
                 curve.setData(line[:, 0], line[:, 2 if self._axis == "Y" else 1])
+
+    def _update_section_curves(self):
+        count = len(self._lines.waterlines)
+        for i, line in enumerate(get_section_lines(self._lines)):
+            if self._axis == "X":
+                # On both sides, like the frames. Waterlines cross the center line
+                gap = np.full((0 if i < count else 1, 3), np.nan)
+                line = np.concatenate((line, gap, line * [1, -1, 1]))
+            columns = {"X": (1, 2), "Y": (0, 2), "Z": (0, 1)}[self._axis]
+            self._section_curves[i].setData(*line[:, columns].T)
 
     def select(self, index, points, frame_points=()):
         """Show the points of a frame or, with None, of no frame
@@ -572,6 +595,16 @@ class PlanViews(QtWidgets.QWidget):
         self.curvature_view.set_frame(self._frame)
         for view in self._views:
             view.update_selected(points if view is self.main_view else [])
+
+
+def get_section_lines(lines):
+    """Get 3D points of the waterlines and verticals"""
+    result = []
+    for curves, axis, name in ((lines.waterlines, 2, "z"), (lines.verticals, 1, "y")):
+        for curve in curves:
+            points = np.array(curve.to_line())
+            result.append(np.insert(points, axis, getattr(curve, name), axis=1))
+    return result
 
 
 def _get_end_lines(lines):

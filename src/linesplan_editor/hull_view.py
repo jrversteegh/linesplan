@@ -21,7 +21,7 @@ SURFACE_OPTIONS = {
 
 
 class HullView(gl.GLViewWidget):
-    """Shows the frames and, if there is one, the surface through the frames"""
+    """Shows the frames, waterlines and verticals and the surface, if there is one"""
 
     def __init__(self):
         super().__init__()
@@ -29,9 +29,16 @@ class HullView(gl.GLViewWidget):
         self._mesh = None
         self._lines = []
         self._selected = None
+        self._limits = None  # Lowest and highest point that the camera shows
 
-    def set_frames(self, frames, patches):
-        """Show other frames"""
+    def set_frames(self, frames, patches, sections=(), is_new=True):
+        """Show other frames
+
+        :param patches: Parts of the surface
+        :param sections: List with 3D points of each waterline and vertical
+        :param is_new: Whether it's another lines plan. Moves the camera to show all of
+            it. Otherwise, it only moves when the lines plan became larger
+        """
         self.clear()
         self._selected = None
         self._lines = [
@@ -46,12 +53,28 @@ class HullView(gl.GLViewWidget):
         for i, (line, frame) in enumerate(zip(self._lines, frames)):
             self.addItem(line)
             self.update_frame(i, frame)
+        lines = [line * [1, side, 1] for line in sections for side in (1, -1)]
+        for line in lines:
+            self.addItem(
+                gl.GLLinePlotItem(
+                    pos=line, color=FRAME_COLOR, antialias=True, glOptions="translucent"
+                )
+            )
         self.update_surface(patches)
-        self._look_at(frames)
-
-    def _look_at(self, frames):
-        points = np.concatenate([_get_frame_line(frame) for frame in frames])
+        lines += [_get_frame_line(frame) for frame in frames]
+        if not lines:
+            return
+        points = np.concatenate(lines)
         low, high = points.min(axis=0), points.max(axis=0)
+        margin = 0.01 * np.linalg.norm(high - low)
+        if not is_new and self._limits is not None:
+            if np.all(low > self._limits[0] - margin):
+                if np.all(high < self._limits[1] + margin):
+                    return
+        self._limits = low, high
+        self._look_at(low, high)
+
+    def _look_at(self, low, high):
         self.setCameraPosition(
             pos=pg.Vector(*(low + high) / 2),
             distance=1.05 * float(np.linalg.norm(high - low)),

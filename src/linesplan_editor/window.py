@@ -1,13 +1,15 @@
 """Main window of the editor"""
 
 import copy
+from functools import partial
 from pathlib import Path
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
-from linesplan import Skin, load_lines_plan, save_lines_plan
+from linesplan import Lines, Skin, load_lines_plan, save_lines_plan
 
 from .action_panel import SIDES, Action, ActionPanel
+from .add_dialog import AddDialog
 from .control import (
     adjust_points,
     fit_splines,
@@ -15,8 +17,9 @@ from .control import (
     get_point_frame,
     move_control_point,
 )
+from .creation import create_frame, create_vertical, create_waterline, get_minimum_count
 from .hull_view import HullView
-from .plan_view import PlanViews
+from .plan_view import PlanViews, get_section_lines
 from .preferences import get_relative, load_preferences, save_preferences
 from .splitter import Splitter
 
@@ -29,31 +32,34 @@ ROW_COUNT_DRAGGING = 80
 
 
 class EditCommand(QtGui.QUndoCommand):
-    """Change of a frame that can be undone"""
+    """Change that can be undone"""
 
-    def __init__(self, window, index, before, after):
+    def __init__(self, set_state, before, after):
+        """Create command
+
+        :param set_state: Function that gets the state to change to
+        """
         super().__init__()
-        self._window = window
-        self._index = index
+        self._set_state = set_state
         self._before = before
         self._after = after
 
     def undo(self):
-        self._window.set_state(self._index, self._before)
+        self._set_state(self._before)
 
     def redo(self):
-        self._window.set_state(self._index, self._after)
+        self._set_state(self._after)
 
 
 class Window(QtWidgets.QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self._lines = None
+        self._lines = Lines()
         self._filename = None
         self._is_fitted = False
         self._point_frames = []
-        # Indices of frames that were changed since their splines were fitted
+        # Frames that were changed since their splines were fitted
         self._changed = set()
         self._skin = None
         self._selected = None
@@ -91,6 +97,7 @@ class Window(QtWidgets.QMainWindow):
         self._create_menus()
         self._update_title()
         self._apply_preferences()
+        self._show_lines()
 
     def _create_actions(self):
         """Create the actions of the panel in the order in which they are shown"""
@@ -99,9 +106,15 @@ class Window(QtWidgets.QMainWindow):
             return self._selected is not None
 
         def is_enabled():
-            return self._selected in self._changed
+            return self._lines.frames[self._selected] in self._changed
 
         return [
+            Action(
+                "Add",
+                "Add a frame, waterline or vertical",
+                self._add,
+                lambda: self._selected is None,
+            ),
             Action(
                 "Spline",
                 "Fit the splines to the points again",
@@ -199,12 +212,17 @@ class Window(QtWidgets.QMainWindow):
             self._side_actions[side] = action
 
     def _update_title(self, *_):
-        has_file = self._filename is not None
-        self._save_action.setEnabled(has_file)
-        self._save_as_action.setEnabled(has_file)
-        name = f"{self._filename.name}[*] - " if has_file else ""
+        has_lines = bool(self._get_objects())
+        self._save_action.setEnabled(has_lines)
+        self._save_as_action.setEnabled(has_lines)
+        name = self._filename.name if self._filename else "New"
+        name = f"{name}[*] - " if has_lines else ""
         self.setWindowTitle(f"{name}Linesplan editor")
         self.setWindowModified(not self._undo_stack.isClean())
+
+    def _get_objects(self):
+        lines = self._lines
+        return lines.frames + lines.waterlines + lines.verticals
 
     def _show_error(self, message):
         QtWidgets.QMessageBox.critical(self, "Linesplan editor", message)
@@ -240,7 +258,7 @@ class Window(QtWidgets.QMainWindow):
         """Open a lines plan. Fits splines to frames that don't have any"""
         try:
             lines = load_lines_plan(filename)
-            if not lines.frames:
+            if not lines.frames + lines.waterlines + lines.verticals:
                 raise ValueError("File has no frames")
             to_fit = [frame for frame in lines.frames if not frame.splines]
             point_frames = [get_point_frame(frame) for frame in lines.frames]
@@ -257,14 +275,23 @@ class Window(QtWidgets.QMainWindow):
         self._is_fitted = bool(to_fit)
         self._point_frames = point_frames
         self._changed = set()
-        self._selected = None
         self._undo_stack.clear()
+        self._show_lines(is_new=True)
+
+    def _show_lines(self, is_new=False):
+        """Show the lines plan after a change of the objects in it
+
+        :param is_new: Whether it's another lines plan
+        """
+        lines = self._lines
         try:
             self._skin = Skin(lines)
         except ValueError:
             self._skin = None  # Only show the frames
+        self._selected = None
         self._plan_views.set_lines(lines)
-        self._hull_view.set_frames(lines.frames, self._get_patches())
+        sections = get_section_lines(lines)
+        self._hull_view.set_frames(lines.frames, self._get_patches(), sections, is_new)
         self._action_panel.refresh()
         self._update_title()
 
@@ -279,7 +306,10 @@ class Window(QtWidgets.QMainWindow):
             return []  # Impossible shape, for example a frame that crosses itself
 
     def save(self):
-        """Save to the current file"""
+        """Save to the current file or else to a new one"""
+        if not self._filename:
+            self.save_as()
+            return
         if self._is_fitted and not self._confirm(
             "This file contains measured points. Saving replaces these by points on "
             "the splines. Replace them?"
@@ -290,7 +320,7 @@ class Window(QtWidgets.QMainWindow):
     def save_as(self):
         """Save to another file"""
         filename, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save lines plan", str(self._filename), FILE_FILTER
+            self, "Save lines plan", str(self._filename or ""), FILE_FILTER
         )
         if filename:
             self._save(Path(filename))
@@ -328,17 +358,17 @@ class Window(QtWidgets.QMainWindow):
         """Get what can be changed of the selected frame"""
         frame = self._lines.frames[self._selected]
         points = self._point_frames[self._selected].yz
-        return copy.deepcopy((frame.splines, points, self._selected in self._changed))
+        return copy.deepcopy((frame.splines, points, frame in self._changed))
 
-    def set_state(self, index, state):
+    def _set_state(self, index, state):
         """Set what can be changed of a frame"""
         frame = self._lines.frames[index]
         frame.splines, self._point_frames[index].yz, is_changed = copy.deepcopy(state)
         frame.update_from_splines()
         if is_changed:
-            self._changed.add(index)
+            self._changed.add(frame)
         else:
-            self._changed.discard(index)
+            self._changed.discard(frame)
         if index != self._selected:
             self.select(index)
         self._update_views()
@@ -362,26 +392,80 @@ class Window(QtWidgets.QMainWindow):
 
     def _on_drag_finished(self):
         splines, _, _ = self._before
-        points = [s.points for s in self._lines.frames[self._selected].splines]
-        if points != [s.points for s in splines]:
-            self._changed.add(self._selected)
+        frame = self._lines.frames[self._selected]
+        if [s.points for s in frame.splines] != [s.points for s in splines]:
+            self._changed.add(frame)
             self._push_edit(self._before)
 
     def _push_edit(self, before):
         """Make the change of the selected frame one that can be undone"""
-        after = self._get_state()
-        self._undo_stack.push(EditCommand(self, self._selected, before, after))
+        set_state = partial(self._set_state, self._selected)
+        self._undo_stack.push(EditCommand(set_state, before, self._get_state()))
 
     def _fit_splines(self):
         """Fit the splines of the selected frame to its points again"""
-        index, before = self._selected, self._get_state()
-        fit_splines(self._lines.frames[index], self._point_frames[index])
-        self._changed.discard(index)
+        frame, before = self._lines.frames[self._selected], self._get_state()
+        fit_splines(frame, self._point_frames[self._selected])
+        self._changed.discard(frame)
         self._push_edit(before)
 
     def _adjust_points(self):
         """Move the points of the selected frame to its splines"""
-        index, before = self._selected, self._get_state()
-        adjust_points(self._lines.frames[index], self._point_frames[index])
-        self._changed.add(index)
+        frame, before = self._lines.frames[self._selected], self._get_state()
+        adjust_points(frame, self._point_frames[self._selected])
+        self._changed.add(frame)
         self._push_edit(before)
+
+    def _add(self):
+        """Ask for the properties of a new object in the plane of the 2D view"""
+        axis = self._plan_views.main_view.axis
+        dialog = AddDialog(self, axis, get_minimum_count(self._lines, axis))
+        if dialog.exec():
+            self.add(axis, dialog.offset, dialog.count)
+
+    def add(self, axis, offset, count):
+        """Add a frame, vertical or waterline
+
+        :param axis: Axis perpendicular to its plane: "X", "Y" or "Z"
+        :param offset: Position of the plane on the axis
+        :param count: Number of points
+        """
+        before = self._get_contents()
+        try:
+            if axis == "X":
+                frame, point_frame = create_frame(self._lines, offset, count)
+                self._lines.add_frame(frame)
+                index = self._lines.frames.index(frame)
+                self._point_frames.insert(index, point_frame)
+            elif axis == "Y":
+                vertical = create_vertical(self._lines, offset, count)
+                self._lines.add_vertical(vertical)
+            else:
+                waterline = create_waterline(self._lines, offset, count)
+                self._lines.add_waterline(waterline)
+        except ValueError as e:
+            self._show_error(f"Can't add this:\n{e}")
+            return
+        command = EditCommand(self._set_contents, before, self._get_contents())
+        self._undo_stack.push(command)
+
+    def _get_contents(self):
+        """Get which objects are in the lines plan. Doesn't copy the objects"""
+        lines = self._lines
+        curves = [
+            (curve, curve.points[:], curve.chines[:])
+            for curve in (lines.center_line, lines.deck_line)
+            if curve
+        ]
+        objects = (self._point_frames, lines.frames, lines.waterlines, lines.verticals)
+        return [items[:] for items in objects], curves
+
+    def _set_contents(self, contents):
+        objects, curves = contents
+        lines = self._lines
+        self._point_frames, lines.frames, lines.waterlines, lines.verticals = (
+            items[:] for items in objects
+        )
+        for curve, points, chines in curves:
+            curve.points, curve.chines = points[:], chines[:]
+        self._show_lines()

@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from linesplan import BSpline, Frame, Lines, Skin, load_lines_plan
-from linesplan.lines import get_hull_volume
+from linesplan.lines import get_hull_volume, line_distance
 from linesplan.triangulation import triangulate
 
 scriptdir = Path(os.path.dirname(os.path.realpath(__file__)))
@@ -210,6 +210,55 @@ class TestMesh(ClosedMeshTest):
                 expected = get_hull_volume(lines.frames)
                 volume = get_volume(vertices, faces)
                 self.assertAlmostEqual(1, volume / expected, delta=0.01)
+
+
+class TestCut(unittest.TestCase):
+
+    def setUp(self):
+        # Half of a round hull with a keel and a deck
+        self.lines = Lines()
+        angles = np.linspace(0, np.pi / 2, 40)
+        for x in range(6):
+            yz = np.column_stack((0.1 + np.sin(angles), 1 - np.cos(angles)))
+            frame = Frame([[0.0, 0.0], *yz.tolist(), [0.0, 1.1]], x=x)
+            frame.chines = [1, 40]
+            self.lines.frames.append(frame)
+
+    def test_frame(self):
+        frame = Skin(self.lines).get_frame(2.3)
+        self.assertEqual(2.3, frame.x)
+        self.assertEqual(2, len(frame.chines))
+        expected = self.lines.frames[0]
+        self.assertLess(line_distance(expected.yz, frame.yz), 1e-3)
+        for c1, c2 in zip([0, *expected.chines, -1], [0, *frame.chines, -1]):
+            np.testing.assert_allclose(frame.yz[c2], expected.yz[c1], atol=1e-6)
+        for x in (-1, 6):
+            self.assertRaises(ValueError, Skin(self.lines).get_frame, x)
+
+    def test_open_frame(self):
+        for frame in self.lines.frames:
+            frame.yz, frame.chines = frame.yz[1:-1], []
+        frame = Skin(self.lines).get_frame(2.3)
+        self.assertEqual([], frame.chines)
+        self.assertLess(line_distance(self.lines.frames[0].yz, frame.yz), 1e-3)
+
+    def test_waterline(self):
+        waterline = Skin(self.lines).get_waterline(0.4)
+        self.assertEqual(0.4, waterline.z)
+        xs, ys = np.transpose(waterline.points)
+        self.assertEqual([0, 5], [xs[0], xs[-1]])
+        np.testing.assert_allclose(ys, 0.1 + np.sqrt(1 - 0.6**2), atol=2e-3)
+        # Through the deck, but not the side
+        self.assertRaises(ValueError, Skin(self.lines).get_waterline, 1.05)
+
+    def test_vertical(self):
+        vertical = Skin(self.lines).get_vertical(0.7)
+        self.assertEqual(0.7, vertical.y)
+        xs, zs = np.transpose(vertical.points)
+        self.assertEqual([0, 5], [xs[0], xs[-1]])
+        # On the bottom instead of the deck
+        np.testing.assert_allclose(zs, 1 - np.sqrt(1 - 0.6**2), atol=2e-3)
+        self.assertRaises(ValueError, Skin(self.lines).get_vertical, 1.2)
 
 
 class TestEnds(ClosedMeshTest):
