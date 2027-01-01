@@ -28,10 +28,14 @@ class TestLines(unittest.TestCase):
 class TestBSpline(unittest.TestCase):
 
     def test_defaults(self):
-        spline = BSpline([[0, 0], [1, 0], [2, 1], [2, 2], [2, 3]])
-        self.assertEqual(3, spline.degree)
-        self.assertEqual([0, 0, 0, 0, 0.5, 1, 1, 1, 1], spline.knots)
-        self.assertEqual(1, BSpline([[0, 0], [1, 0]]).degree)
+        points = [[0, 0], [1, 0], [2, 1], [2, 2], [2, 3], [1, 4]]
+        spline = BSpline(points)
+        self.assertEqual(4, spline.degree)
+        self.assertEqual([0, 0, 0, 0, 0, 0.5, 1, 1, 1, 1, 1], spline.knots)
+        # Lower with fewer points
+        self.assertEqual(
+            [1, 2, 3, 4], [BSpline(points[:n]).degree for n in range(2, 6)]
+        )
 
     def test_to_line(self):
         # Single span cubic is a Bezier curve
@@ -58,7 +62,7 @@ class TestBSpline(unittest.TestCase):
             self.assertEqual(line[-1], spline.points[-1])
             distances.append(line_distance(line, spline.to_line()))
         self.assertEqual(sorted(distances, reverse=True), distances)
-        self.assertLess(distances[-1], 0.003)
+        self.assertLess(distances[-1], 0.004)
 
     def test_fit_straight(self):
         line = [[0.0, 1.0], [3.0, 1.0]]
@@ -266,10 +270,10 @@ class TestFrameSplines(unittest.TestCase):
         self.frame = self.lines.frames[0]
 
     def test_update_from_splines(self):
-        self.assertEqual([1, 31], self.frame.chines)
-        self.assertEqual(47, len(self.frame))
+        self.assertEqual([1, 16], self.frame.chines)
+        self.assertEqual(32, len(self.frame))
         self.assertEqual([0.1, 0], self.frame.yz[1])
-        self.assertEqual([1.9, 3], self.frame.yz[31])
+        self.assertEqual([1.9, 3], self.frame.yz[16])
         lines = [spline.to_line() for spline in self.frame.splines]
         self.assertEqual(lines, list(self.frame.sections()))
 
@@ -283,7 +287,7 @@ class TestFrameSplines(unittest.TestCase):
         yz = self.frame.yz
         self.frame.update_from_splines()
         np.testing.assert_allclose(self.frame.yz, yz, atol=1e-12)
-        self.assertEqual([4.3, 5], self.frame.yz[31])
+        self.assertEqual([4.3, 5], self.frame.yz[16])
 
     def test_insert_delete(self):
         yz = copy.deepcopy(self.frame.yz)
@@ -298,7 +302,7 @@ class TestFrameSplines(unittest.TestCase):
         self.frame.splines = closed[1:2]
         self.lines.close_frames()
         self.assertEqual(3, len(self.frame.splines))
-        self.assertEqual([1, 31], self.frame.chines)
+        self.assertEqual([1, 16], self.frame.chines)
         self.assertEqual([0, 0], self.frame.yz[0])
         self.assertEqual([0, 3], self.frame.yz[-1])
 
@@ -322,7 +326,7 @@ class TestFrameSplines(unittest.TestCase):
         distances = lines.fit_splines()
         self.assertEqual(3, len(distances))
         self.assertEqual(0.0, distances[0])
-        self.assertLess(distances[1], 4e-3)
+        self.assertLess(distances[1], 5e-3)
         self.assertLess(distances[2], 5e-2)
         for f1, f2 in zip(original.frames, lines.frames, strict=True):
             self.assertEqual([2, 10, 4], [len(s.points) for s in f2.splines])

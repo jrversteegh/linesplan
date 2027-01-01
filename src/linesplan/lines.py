@@ -79,14 +79,14 @@ class BSpline(Object):
         """Create B-spline
 
         :param points: List of control points
-        :param degree: Degree of the spline. 3 when not provided, or lower when there
-            are fewer than 4 points
+        :param degree: Degree of the spline. 4 when not provided, or lower when there
+            are fewer than 5 points
         :param knots: List of knots. Uniform when not provided
         """
         super().__init__()
         self.points = [[float(c) for c in point] for point in points]
         count = len(self.points)
-        self.degree = min(3, count - 1) if degree is None else degree
+        self.degree = min(4, count - 1) if degree is None else degree
         if self.degree < 1 or count <= self.degree:
             raise ValueError(
                 f"B-spline of degree {self.degree} can't have {count} points"
