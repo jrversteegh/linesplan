@@ -61,6 +61,14 @@ class TestPlanViews(unittest.TestCase):
     def get_selected(self):
         return self.view._control_points.selected
 
+    def check_no_curvature(self):
+        """Check that the curvature view is visible, but shows nothing"""
+        view = self.views.curvature_view
+        self.assertTrue(view.isVisible())
+        self.assertIsNone(view._control_points.selected)
+        self.assertEqual(0, len(view._control_points.scatter.data))
+        self.assertEqual(0, len(view._curve.getData()[0]))
+
     def get_pixel(self, x, y, view=None):
         view = view or self.view
         point = view.getViewBox().mapViewToScene(QtCore.QPointF(x, y))
@@ -174,12 +182,12 @@ class TestPlanViews(unittest.TestCase):
         self.views.select(None, [])
         self.assertIsNone(self.get_selected())
         self.assertEqual(0, len(self.view._control_points.scatter.data))
-        self.assertTrue(self.views.curvature_view.isHidden())
+        self.check_no_curvature()
         QtTest.QTest.keyClick(self.view, KEYS.Key_Up)
         self.views.tiles[1].click()
         self.assertEqual([], self.events)
         self.select(3)
-        self.assertFalse(self.views.curvature_view.isHidden())
+        self.assertGreater(len(self.views.curvature_view._curve.getData()[0]), 0)
         self.assertEqual(sizes, self.views.splitter.sizes())
 
     def test_step_buttons(self):
@@ -290,7 +298,8 @@ class TestPlanViews(unittest.TestCase):
                 self.assertFalse(
                     buttons.previous.isEnabled() or buttons.next.isEnabled()
                 )
-                self.assertFalse(self.views.curvature_view.isHidden())
+                curve = self.views.curvature_view._curve
+                self.assertGreater(len(curve.getData()[0]), 0)
                 self.click(1, 1.2)
                 self.assertEqual(1, self.get_selected())
                 self.drag((1, 1.2), (1.3, 1.7))
@@ -394,8 +403,9 @@ class TestPlanViews(unittest.TestCase):
         self.click(2, 0.6)
         self.select(2)
         self.assertIsNone(view._control_points.selected)
+        self.click(2, 1)
         self.views.set_lines(self.lines)
-        self.assertTrue(view.isHidden())
+        self.check_no_curvature()
 
     def test_straight_frame(self):
         self.frame.splines = [BSpline([[0, 0], [0.3, 0.7], [0.6, 1.4], [0.9, 2.1]])]

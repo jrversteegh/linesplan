@@ -390,7 +390,11 @@ class CurvatureView(pg.PlotWidget):
         self._control_points.select(index)
 
     def set_line(self, line):
-        """Show a line"""
+        """Show a line or, with None, nothing"""
+        if line is None:
+            self._curve.setData([], [])
+            self._control_points.set_points([])
+            return
         curves, positions = get_curvature(line)
         # At a chine, the curvature is unknown, so the curve is interrupted there
         gap = [np.nan]
@@ -484,8 +488,8 @@ class Tile(QtWidgets.QPushButton):
 class PlanViews(QtWidgets.QWidget):
     """View of the lines plan with tiles above it to choose the viewing direction
 
-    When a line is selected, there is a view of its curvature below it. A panel can be on
-    each of the sides of these views."""
+    Below it is a view of the curvature of the selected line. A panel can be on each of
+    the sides of these views."""
 
     selection_changed = QtCore.Signal(object)  # Index of the control point or None
     step_clicked = QtCore.Signal(int)  # To the previous (-1) or next (1) line
@@ -505,7 +509,6 @@ class PlanViews(QtWidgets.QWidget):
             proportions=[2, 1],
             minimum=80,
         )
-        self.splitter.set_view_visible(self.curvature_view, False)
         self.tiles = [Tile(axis) for axis in AXES]
         group = QtWidgets.QButtonGroup(self)
         tile_layout = QtWidgets.QHBoxLayout()
@@ -550,10 +553,11 @@ class PlanViews(QtWidgets.QWidget):
     def set_lines(self, plan):
         """Show another lines plan"""
         self._plan = plan
-        self.splitter.set_view_visible(self.curvature_view, False)
         self._step_buttons.set_selected(None, 0)
         for view in self._views:
             view.set_lines(plan)
+        self.curvature_view.select_point(None)
+        self.curvature_view.set_line(None)
 
     def select(self, index, points=(), line_points=()):
         """Show the points of a line or, with None, of no line
@@ -564,10 +568,11 @@ class PlanViews(QtWidgets.QWidget):
         """
         for view in self._views:
             view.select(index)
-        self.splitter.set_view_visible(self.curvature_view, index is not None)
+        self.curvature_view.select_point(self.main_view.selected_point)
         if index is None:
             self._step_buttons.set_selected(None, 0)
             self.main_view.set_points([], [])
+            self.curvature_view.set_line(None)
             return
         # Steps are to lines of the same kind
         plan, i = self._plan, index
@@ -576,7 +581,6 @@ class PlanViews(QtWidgets.QWidget):
                 self._step_buttons.set_selected(i, len(lines))
                 break
             i -= len(lines)
-        self.curvature_view.select_point(self.main_view.selected_point)
         self.update_lines([], points, line_points)
 
     def update_lines(self, indices, points, line_points):

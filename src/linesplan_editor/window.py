@@ -204,11 +204,12 @@ class Window(QtWidgets.QMainWindow):
         self._right_splitter.proportions = preferences["right_view_heights"]
         self._hull_view_action.setChecked(preferences["is_3d_view_visible"])
         self._hydrostatics_action.setChecked(preferences["is_hydrostatics_visible"])
-        self._update_right_views()
+        self._curvature_action.setChecked(preferences["is_curvature_visible"])
+        self._show_checked_views()
         self._set_panel_side(preferences["action_panel_side"])
 
-    def _update_right_views(self):
-        """Show the views on the right that are checked in the menu"""
+    def _show_checked_views(self):
+        """Show the views that are checked in the menu"""
         is_any_visible = False
         for view, action in (
             (self._hull_view, self._hull_view_action),
@@ -217,6 +218,9 @@ class Window(QtWidgets.QMainWindow):
             self._right_splitter.set_view_visible(view, action.isChecked())
             is_any_visible |= action.isChecked()
         self._splitter.set_view_visible(self._right_splitter, is_any_visible)
+        self._plan_views.splitter.set_view_visible(
+            self._plan_views.curvature_view, self._curvature_action.isChecked()
+        )
 
     def _save_preferences(self):
         size = self.normalGeometry().size() if self.isMaximized() else self.size()
@@ -226,6 +230,7 @@ class Window(QtWidgets.QMainWindow):
                 "is_maximized": self.isMaximized(),
                 "is_3d_view_visible": self._hull_view_action.isChecked(),
                 "is_hydrostatics_visible": self._hydrostatics_action.isChecked(),
+                "is_curvature_visible": self._curvature_action.isChecked(),
                 "view_widths": get_relative(self._splitter.proportions),
                 "plan_view_heights": get_relative(
                     self._plan_views.splitter.proportions
@@ -254,9 +259,14 @@ class Window(QtWidgets.QMainWindow):
         view_menu = self.menuBar().addMenu("&View")
         self._hull_view_action = view_menu.addAction("&3D View")
         self._hydrostatics_action = view_menu.addAction("&Hydrostatics")
-        for action in (self._hull_view_action, self._hydrostatics_action):
+        self._curvature_action = view_menu.addAction("&Curvature")
+        for action in (
+            self._hull_view_action,
+            self._hydrostatics_action,
+            self._curvature_action,
+        ):
             action.setCheckable(True)
-            action.triggered.connect(self._update_right_views)
+            action.triggered.connect(self._show_checked_views)
         side_menu = view_menu.addMenu("&Action Panel")
         side_group = QtGui.QActionGroup(self)
         self._side_actions = {}

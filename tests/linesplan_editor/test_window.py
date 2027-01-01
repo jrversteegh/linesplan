@@ -106,7 +106,7 @@ class TestPreferences(WindowTestCase):
         window._plan_views.splitter.proportions = [1, 1]
         expected = self.get_sizes(window)
         # Also when the curvature view is hidden at the end
-        window.select(None)
+        window._curvature_action.trigger()
         window.close()
         self.assertTrue(self.path.exists())
         for _ in range(2):
@@ -170,6 +170,24 @@ class TestPreferences(WindowTestCase):
             (heights, window._right_splitter),
         ):
             self.assertAlmostEqual(expected[0], splitter.sizes()[0], delta=2)
+        window.close()
+
+    def test_curvature_view(self):
+        window = self.open_window()
+        views = window._plan_views
+        action = window._curvature_action
+        for is_visible in (True, False, True, False):
+            self.assertEqual(is_visible, action.isChecked())
+            # It doesn't matter whether a line is selected
+            for index in (None, 3):
+                window.select(index)
+                self.assertEqual(is_visible, views.curvature_view.isVisible())
+            action.trigger()
+        action.trigger()
+        window.close()
+        window = self.open_window()
+        self.assertFalse(window._curvature_action.isChecked())
+        self.assertFalse(window._plan_views.curvature_view.isVisible())
         window.close()
 
     @staticmethod

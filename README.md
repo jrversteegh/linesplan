@@ -23,7 +23,8 @@ control points and drag that or move it with the arrow keys. Another click on th
 or the line deselects it. The "<" and ">" buttons or page down and page up select the
 previous and next line of the same kind. The tiles above this view choose the axis to
 look along. The view below it shows the curvature along the selected line: above the
-line where the hull is round and below it where the hull is hollow.
+line where the hull is round and below it where the hull is hollow. The view menu shows
+or hides it.
 
 Each line has its own splines. After a change of a line, the editor moves the control
 points of the lines that it crosses as little as needed, and then those of the lines

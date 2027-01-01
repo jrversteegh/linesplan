@@ -15,6 +15,7 @@ DEFAULTS = {
     "is_maximized": False,
     "is_3d_view_visible": True,
     "is_hydrostatics_visible": False,
+    "is_curvature_visible": True,
     # Relative widths of the views on the left and on the right
     "view_widths": [0.5, 0.5],
     # Relative heights of the 2D view and the curvature view
