@@ -164,7 +164,7 @@ class TestPlanViews(unittest.TestCase):
         self.click(x, y)
         self.assertEqual([3], clicked)
         self.click(2, 1)
-        sizes = self.views._splitter.sizes()
+        sizes = self.views.splitter.sizes()
         self.views.select(None, [])
         self.assertIsNone(self.get_selected())
         self.assertEqual(0, len(self.view._control_points.scatter.data))
@@ -174,7 +174,7 @@ class TestPlanViews(unittest.TestCase):
         self.assertEqual([], self.events)
         self.select(3)
         self.assertFalse(self.views.curvature_view.isHidden())
-        self.assertEqual(sizes, self.views._splitter.sizes())
+        self.assertEqual(sizes, self.views.splitter.sizes())
 
     def test_step_buttons(self):
         buttons = self.views._step_buttons
@@ -262,7 +262,7 @@ class TestPlanViews(unittest.TestCase):
 
     def test_curvature_view(self):
         view = self.views.curvature_view
-        sizes = self.views._splitter.sizes()
+        sizes = self.views.splitter.sizes()
         self.assertAlmostEqual(1 / 3, sizes[1] / sum(sizes), delta=0.02)
         _, positions = get_curvature(self.frame)
         self.click(positions[3], 0, view)

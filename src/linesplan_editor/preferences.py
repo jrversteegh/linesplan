@@ -11,10 +11,14 @@ FILENAME = "editor.json"
 DEFAULTS = {
     "window_size": [1400, 800],
     "is_maximized": False,
-    # Relative widths of the 2D and 3D view
+    "is_3d_view_visible": True,
+    "is_hydrostatics_visible": False,
+    # Relative widths of the views on the left and on the right
     "view_widths": [0.5, 0.5],
     # Relative heights of the 2D view and the curvature view
     "plan_view_heights": [0.667, 0.333],
+    # Relative heights of the 3D view and the hydrostatics
+    "right_view_heights": [0.667, 0.333],
 }
 
 

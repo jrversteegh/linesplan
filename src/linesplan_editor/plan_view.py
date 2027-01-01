@@ -5,6 +5,7 @@ import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from .curvature import get_curvature
+from .splitter import Splitter
 
 AXES = ("X", "Y", "Z")
 
@@ -470,20 +471,19 @@ class PlanViews(QtWidgets.QWidget):
         super().__init__()
         self._lines = None
         self._frame = None
-        self._heights = [2, 1]
         self.main_view = PlanView(AXES[0])
         self._step_buttons = StepButtons(self.main_view)
         self._step_buttons.clicked.connect(self._on_step_clicked)
         self.curvature_view = CurvatureView()
-        self.curvature_view.hide()
         self.main_view.selection_changed.connect(self.curvature_view.select_point)
         self.curvature_view.selection_changed.connect(self._on_point_selected)
-        self._splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
-        for view, stretch in ((self.main_view, 2), (self.curvature_view, 1)):
-            view.setMinimumHeight(80)
-            self._splitter.addWidget(view)
-            self._splitter.setStretchFactor(self._splitter.indexOf(view), stretch)
-        self._splitter.setChildrenCollapsible(False)
+        self.splitter = Splitter(
+            QtCore.Qt.Orientation.Vertical,
+            [self.main_view, self.curvature_view],
+            proportions=[2, 1],
+            minimum=80,
+        )
+        self.splitter.set_view_visible(self.curvature_view, False)
         self.tiles = [Tile(axis) for axis in AXES]
         group = QtWidgets.QButtonGroup(self)
         tile_layout = QtWidgets.QHBoxLayout()
@@ -495,24 +495,8 @@ class PlanViews(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(tile_layout)
-        layout.addWidget(self._splitter, 1)
+        layout.addWidget(self.splitter, 1)
         self._views = [self.main_view] + [tile.view for tile in self.tiles]
-
-    def get_heights(self):
-        """Get heights of the main view and the curvature view when that is shown"""
-        if self.curvature_view.isHidden():
-            return self._heights
-        return self._splitter.sizes()
-
-    def set_heights(self, heights):
-        """Set relative heights of the main view and the curvature view"""
-        self._heights = heights
-        # The splitter scales these to the available height
-        self._splitter.setSizes([round(10000 * h / sum(heights)) for h in heights])
-
-    def _hide_curvature(self):
-        self._heights = self.get_heights()
-        self.curvature_view.hide()
 
     def _on_tile_clicked(self, axis):
         self.main_view.set_axis(axis)
@@ -529,7 +513,7 @@ class PlanViews(QtWidgets.QWidget):
     def set_lines(self, lines):
         """Show another lines plan"""
         self._lines = lines
-        self._hide_curvature()
+        self.splitter.set_view_visible(self.curvature_view, False)
         self._step_buttons.set_selected(None, 0)
         for view in self._views:
             view.set_lines(lines)
@@ -547,14 +531,12 @@ class PlanViews(QtWidgets.QWidget):
         self._step_buttons.set_selected(index, len(self._lines.frames))
         if index is None:
             self._frame = None
-            self._hide_curvature()
+            self.splitter.set_view_visible(self.curvature_view, False)
             return
         self._frame = self._lines.frames[index]
         self.curvature_view.set_frame(self._frame)
         self.curvature_view.select_point(self.main_view.selected_point)
-        if self.curvature_view.isHidden():
-            self.curvature_view.show()
-            self.set_heights(self._heights)
+        self.splitter.set_view_visible(self.curvature_view, True)
 
     def update_selected(self, points):
         """Update the selected frame after a change"""

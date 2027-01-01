@@ -58,8 +58,8 @@ class TestPreferences(unittest.TestCase):
     def get_sizes(window):
         return (
             [window.width(), window.height()],
-            preferences.get_relative(window._splitter.sizes()),
-            preferences.get_relative(window._plan_views.get_heights()),
+            preferences.get_relative(window._splitter.proportions),
+            preferences.get_relative(window._plan_views.splitter.proportions),
         )
 
     def check_sizes(self, window, expected):
@@ -75,7 +75,7 @@ class TestPreferences(unittest.TestCase):
         window.resize(700, 650)
         QtTest.QTest.qWait(50)
         window._splitter.setSizes([400, 300])
-        window._plan_views.set_heights([1, 1])
+        window._plan_views.splitter.proportions = [1, 1]
         expected = self.get_sizes(window)
         # Also when the curvature view is hidden at the end
         window.select(None)
@@ -101,6 +101,53 @@ class TestPreferences(unittest.TestCase):
         QtTest.QTest.qWait(50)
         self.assertEqual([700, 600], [window.width(), window.height()])
         window.close()
+
+    def test_right_views(self):
+        def get_visible():
+            views = (window._right_splitter, window._hull_view)
+            return [v.isVisible() for v in (*views, window._hydrostatics_view)]
+
+        window = self.open_window()
+        window.resize(700, 600)
+        hull_action = window._hull_view_action
+        hydrostatics_action = window._hydrostatics_action
+        self.assertEqual([True, True, False], get_visible())
+        self.assertEqual([True, False], self.get_checked(window))
+        hydrostatics_action.trigger()
+        QtTest.QTest.qWait(50)
+        self.assertEqual([True, True, True], get_visible())
+        top, bottom = window._hull_view.geometry(), window._hydrostatics_view.geometry()
+        self.assertLess(top.bottom(), bottom.top())
+        self.assertEqual(top.width(), bottom.width())
+        window._splitter.setSizes([400, 300])
+        window._right_splitter.setSizes([300, 250])
+        widths, heights = window._splitter.sizes(), window._right_splitter.sizes()
+        hull_action.trigger()
+        self.assertEqual([True, False, True], get_visible())
+        hydrostatics_action.trigger()
+        QtTest.QTest.qWait(50)
+        self.assertEqual([False, False, False], get_visible())
+        self.assertEqual(window.width(), window._plan_views.width())
+        window.close()
+        # The views have the same sizes when they are visible again
+        window = self.open_window()
+        self.assertEqual([False, False, False], get_visible())
+        self.assertEqual([False, False], self.get_checked(window))
+        window._hydrostatics_action.trigger()
+        window._hull_view_action.trigger()
+        QtTest.QTest.qWait(50)
+        self.assertEqual([True, True, True], get_visible())
+        for expected, splitter in (
+            (widths, window._splitter),
+            (heights, window._right_splitter),
+        ):
+            self.assertAlmostEqual(expected[0], splitter.sizes()[0], delta=2)
+        window.close()
+
+    @staticmethod
+    def get_checked(window):
+        actions = (window._hull_view_action, window._hydrostatics_action)
+        return [action.isChecked() for action in actions]
 
     def test_invalid(self):
         self.path.parent.mkdir()

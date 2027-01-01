@@ -10,6 +10,7 @@ from .control import get_control_points, move_control_point, set_control_points
 from .hull_view import HullView
 from .plan_view import PlanViews
 from .preferences import get_relative, load_preferences, save_preferences
+from .splitter import Splitter
 
 FILE_FILTER = "Lines plan (*.json)"
 
@@ -56,12 +57,20 @@ class Window(QtWidgets.QMainWindow):
         main_view.point_dragged.connect(self._on_point_dragged)
         main_view.drag_finished.connect(self._on_drag_finished)
         self._hull_view = HullView()
-        self._splitter = QtWidgets.QSplitter()
-        for view in (self._plan_views, self._hull_view):
-            view.setMinimumWidth(200)
-            self._splitter.addWidget(view)
-            self._splitter.setStretchFactor(self._splitter.indexOf(view), 1)
-        self._splitter.setChildrenCollapsible(False)
+        self._hydrostatics_view = QtWidgets.QFrame()
+        self._hydrostatics_view.setStyleSheet("background: white")
+        self._right_splitter = Splitter(
+            QtCore.Qt.Orientation.Vertical,
+            [self._hull_view, self._hydrostatics_view],
+            proportions=[2, 1],
+            minimum=80,
+        )
+        self._splitter = Splitter(
+            QtCore.Qt.Orientation.Horizontal,
+            [self._plan_views, self._right_splitter],
+            proportions=[1, 1],
+            minimum=200,
+        )
         self.setCentralWidget(self._splitter)
 
         self._undo_stack = QtGui.QUndoStack(self)
@@ -76,10 +85,23 @@ class Window(QtWidgets.QMainWindow):
         self.resize(size.boundedTo(self.screen().availableSize()))
         if preferences["is_maximized"]:
             self.setWindowState(QtCore.Qt.WindowState.WindowMaximized)
-        widths = preferences["view_widths"]
-        # The splitter scales these to the available width
-        self._splitter.setSizes([round(10000 * w / sum(widths)) for w in widths])
-        self._plan_views.set_heights(preferences["plan_view_heights"])
+        self._splitter.proportions = preferences["view_widths"]
+        self._plan_views.splitter.proportions = preferences["plan_view_heights"]
+        self._right_splitter.proportions = preferences["right_view_heights"]
+        self._hull_view_action.setChecked(preferences["is_3d_view_visible"])
+        self._hydrostatics_action.setChecked(preferences["is_hydrostatics_visible"])
+        self._update_right_views()
+
+    def _update_right_views(self):
+        """Show the views on the right that are checked in the menu"""
+        is_any_visible = False
+        for view, action in (
+            (self._hull_view, self._hull_view_action),
+            (self._hydrostatics_view, self._hydrostatics_action),
+        ):
+            self._right_splitter.set_view_visible(view, action.isChecked())
+            is_any_visible |= action.isChecked()
+        self._splitter.set_view_visible(self._right_splitter, is_any_visible)
 
     def _save_preferences(self):
         size = self.normalGeometry().size() if self.isMaximized() else self.size()
@@ -87,8 +109,13 @@ class Window(QtWidgets.QMainWindow):
             {
                 "window_size": [size.width(), size.height()],
                 "is_maximized": self.isMaximized(),
-                "view_widths": get_relative(self._splitter.sizes()),
-                "plan_view_heights": get_relative(self._plan_views.get_heights()),
+                "is_3d_view_visible": self._hull_view_action.isChecked(),
+                "is_hydrostatics_visible": self._hydrostatics_action.isChecked(),
+                "view_widths": get_relative(self._splitter.proportions),
+                "plan_view_heights": get_relative(
+                    self._plan_views.splitter.proportions
+                ),
+                "right_view_heights": get_relative(self._right_splitter.proportions),
             }
         )
 
@@ -108,6 +135,12 @@ class Window(QtWidgets.QMainWindow):
         ):
             action.setShortcut(key)
             edit_menu.addAction(action)
+        view_menu = self.menuBar().addMenu("&View")
+        self._hull_view_action = view_menu.addAction("&3D View")
+        self._hydrostatics_action = view_menu.addAction("&Hydrostatics")
+        for action in (self._hull_view_action, self._hydrostatics_action):
+            action.setCheckable(True)
+            action.triggered.connect(self._update_right_views)
 
     def _update_title(self, *_):
         has_file = self._filename is not None
