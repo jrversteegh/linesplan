@@ -11,6 +11,7 @@ from pyqtgraph.Qt import QtCore, QtTest
 
 from linesplan import BSpline, Frame, Lines
 from linesplan_editor.control import get_control_points, move_control_point
+from linesplan_editor.curvature import get_curvature
 from linesplan_editor.plan_view import PlanViews
 
 LEFT = QtCore.Qt.MouseButton.LeftButton
@@ -54,12 +55,14 @@ class TestPlanViews(unittest.TestCase):
     def get_selected(self):
         return self.view._control_points.selected
 
-    def get_pixel(self, x, y):
-        point = self.view.getViewBox().mapViewToScene(QtCore.QPointF(x, y))
-        return self.view.mapFromScene(point)
+    def get_pixel(self, x, y, view=None):
+        view = view or self.view
+        point = view.getViewBox().mapViewToScene(QtCore.QPointF(x, y))
+        return view.mapFromScene(point)
 
-    def click(self, x, y):
-        QtTest.QTest.mouseClick(self.view.viewport(), LEFT, pos=self.get_pixel(x, y))
+    def click(self, x, y, view=None):
+        view = view or self.view
+        QtTest.QTest.mouseClick(view.viewport(), LEFT, pos=self.get_pixel(x, y, view))
 
     def drag(self, start, end):
         viewport = self.view.viewport()
@@ -153,6 +156,40 @@ class TestPlanViews(unittest.TestCase):
         self.assertEqual(2, self.get_selected())
         self.select(2)
         self.assertIsNone(self.get_selected())
+
+    def test_curvature_view(self):
+        view = self.views.curvature_view
+        sizes = self.views._splitter.sizes()
+        self.assertAlmostEqual(1 / 3, sizes[1] / sum(sizes), delta=0.02)
+        _, positions = get_curvature(self.frame)
+        self.click(positions[3], 0, view)
+        self.assertEqual(3, self.get_selected())
+        self.click(2, 1)
+        self.assertEqual(2, view._control_points.selected)
+        self.click(positions[2], 0, view)
+        self.assertIsNone(self.get_selected())
+        self.assertEqual([], self.events)
+        # The curve fills the height
+        for height in (1.0, 0.6):
+            self.on_dragged(2, 2, height)
+            _, (low, high) = view.viewRange()
+            ((_, curvature),), _ = get_curvature(self.frame)
+            self.assertGreater(high, curvature.max())
+            self.assertLess(low, 0)
+            self.assertGreater(
+                curvature.max() - min(0, curvature.min()), 0.8 * (high - low)
+            )
+        self.click(2, 0.6)
+        self.select(2)
+        self.assertIsNone(view._control_points.selected)
+        self.views.set_lines(self.lines)
+        self.assertTrue(view.isHidden())
+
+    def test_straight_frame(self):
+        self.frame.splines = [BSpline([[0, 0], [0.3, 0.7], [0.6, 1.4], [0.9, 2.1]])]
+        self.select(3)
+        _, (low, high) = self.views.curvature_view.viewRange()
+        self.assertGreater(high - low, 1e-3)
 
 
 if __name__ == "__main__":

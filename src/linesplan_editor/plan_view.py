@@ -4,12 +4,15 @@ import numpy as np
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtWidgets
 
+from .curvature import get_curvature
+
 AXES = ("X", "Y", "Z")
 
 FRAME_PEN = pg.mkPen("#909090", width=1)
 LINE_PEN = pg.mkPen("#404040", width=1)
 SELECTED_PEN = pg.mkPen("#00798c", width=2)
 POLYGON_PEN = pg.mkPen("#d1495b", width=1, style=QtCore.Qt.PenStyle.DashLine)
+CURVATURE_PEN = pg.mkPen("#404040", width=2)
 POINT_BRUSH = pg.mkBrush("#d1495b")
 POINT_SIZE = 9
 SELECTED_POINT_SIZE = 16
@@ -24,6 +27,9 @@ ARROW_KEYS = {
     QtCore.Qt.Key.Key_Up: (0, 1),
     QtCore.Qt.Key.Key_Down: (0, -1),
 }
+
+# Frames that turn less than this (radians) in total, are shown as straight
+MIN_TURN = 0.01
 
 TILE_HEIGHT = 90
 TILE_STYLE = """
@@ -41,9 +47,12 @@ class ControlPoints(pg.GraphItem):
     drag_started = QtCore.Signal()
     dragged = QtCore.Signal(int, float, float)
     drag_finished = QtCore.Signal()
+    selection_changed = QtCore.Signal(object)  # Index or None
 
-    def __init__(self):
+    def __init__(self, pen=POLYGON_PEN, is_movable=True):
         self.selected = None
+        self._pen = pen
+        self._is_movable = is_movable
         self._points = np.empty((0, 2))
         self._grab_offset = None
         super().__init__()
@@ -64,7 +73,7 @@ class ControlPoints(pg.GraphItem):
         self.setData(
             pos=points,
             adj=np.column_stack((indices[:-1], indices[1:])),
-            pen=POLYGON_PEN,
+            pen=self._pen,
             symbol="o",
             size=np.where(indices == self.selected, SELECTED_POINT_SIZE, POINT_SIZE),
             symbolPen=None,
@@ -81,9 +90,11 @@ class ControlPoints(pg.GraphItem):
 
         index = int(min(points, key=get_order).index())
         self.select(None if index == self.selected else index)
+        self.selection_changed.emit(self.selected)
 
     def mouseDragEvent(self, event):
-        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+        is_left = event.button() == QtCore.Qt.MouseButton.LeftButton
+        if not is_left or not self._is_movable:
             event.ignore()
             return
         if event.isStart():
@@ -117,6 +128,7 @@ class PlanView(pg.PlotWidget):
     drag_started = QtCore.Signal()
     point_dragged = QtCore.Signal(int, float, float)
     drag_finished = QtCore.Signal()
+    selection_changed = QtCore.Signal(object)
 
     def __init__(self, axis):
         super().__init__(background="w", enableMenu=False)
@@ -137,7 +149,18 @@ class PlanView(pg.PlotWidget):
         self._control_points.drag_started.connect(self.drag_started)
         self._control_points.dragged.connect(self._on_dragged)
         self._control_points.drag_finished.connect(self.drag_finished)
+        self._control_points.selection_changed.connect(self.selection_changed)
         self.addItem(self._control_points)
+
+    @property
+    def selected_point(self):
+        """Index of the selected control point or None"""
+        return self._control_points.selected
+
+    def select_point(self, index):
+        """Select a control point of the selected frame or, with None, no point"""
+        self._finish_keys()
+        self._control_points.select(index)
 
     def _get_side(self, index):
         return -1.0 if index < len(self._curves) // 2 else 1.0
@@ -281,6 +304,48 @@ class PlanView(pg.PlotWidget):
         self._control_points.set_points(self._project(self._selected, points))
 
 
+class CurvatureView(pg.PlotWidget):
+    """View of the curvature along a frame
+
+    The horizontal line is the frame, from the bottom to the top, with its control
+    points. The curve is above the line where the frame is round and below it where the
+    frame is hollow. It's scaled to the height of the view."""
+
+    selection_changed = QtCore.Signal(object)
+
+    def __init__(self):
+        super().__init__(background="w", enableMenu=False)
+        self.hideButtons()
+        self.setMouseEnabled(x=False, y=False)
+        self._curve = pg.PlotCurveItem(pen=CURVATURE_PEN, connect="finite")
+        self._control_points = ControlPoints(SELECTED_PEN, is_movable=False)
+        self._control_points.selection_changed.connect(self.selection_changed)
+        self.addItem(self._control_points)
+        self.addItem(self._curve)
+
+    def select_point(self, index):
+        """Select a control point or, with None, no point"""
+        self._control_points.select(index)
+
+    def set_frame(self, frame):
+        """Show a frame"""
+        curves, positions = get_curvature(frame)
+        # At a chine, the curvature is unknown, so the curve is interrupted there
+        gap = [np.nan]
+        distances = np.concatenate([v for curve in curves for v in (curve[0], gap)])
+        curvature = np.concatenate([v for curve in curves for v in (curve[1], gap)])
+        self._curve.setData(distances, curvature)
+        self._control_points.set_points(
+            np.column_stack((positions, np.zeros(len(positions))))
+        )
+        length = max(float(positions[-1]), 1e-9)
+        low = min(0.0, float(np.nanmin(curvature, initial=0.0)))
+        high = max(0.0, float(np.nanmax(curvature, initial=0.0)))
+        high = max(high, low + MIN_TURN / length)
+        self.setXRange(0.0, length, padding=0.03)
+        self.setYRange(low, high, padding=0.08)
+
+
 class Tile(QtWidgets.QPushButton):
     """Button with a small view along one of the axes"""
 
@@ -307,11 +372,26 @@ class Tile(QtWidgets.QPushButton):
 
 
 class PlanViews(QtWidgets.QWidget):
-    """View of the lines plan with tiles above it to choose the viewing direction"""
+    """View of the lines plan with tiles above it to choose the viewing direction
+
+    When a frame is selected, there is a view of its curvature below it."""
 
     def __init__(self):
         super().__init__()
+        self._lines = None
+        self._frame = None
+        self._is_split = False
         self.main_view = PlanView(AXES[0])
+        self.curvature_view = CurvatureView()
+        self.curvature_view.hide()
+        self.main_view.selection_changed.connect(self.curvature_view.select_point)
+        self.curvature_view.selection_changed.connect(self._on_point_selected)
+        self._splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        for view, stretch in ((self.main_view, 2), (self.curvature_view, 1)):
+            view.setMinimumHeight(80)
+            self._splitter.addWidget(view)
+            self._splitter.setStretchFactor(self._splitter.indexOf(view), stretch)
+        self._splitter.setChildrenCollapsible(False)
         self.tiles = [Tile(axis) for axis in AXES]
         group = QtWidgets.QButtonGroup(self)
         tile_layout = QtWidgets.QHBoxLayout()
@@ -323,15 +403,21 @@ class PlanViews(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(tile_layout)
-        layout.addWidget(self.main_view, 1)
+        layout.addWidget(self._splitter, 1)
         self._views = [self.main_view] + [tile.view for tile in self.tiles]
 
     def _on_tile_clicked(self, axis):
         self.main_view.set_axis(axis)
         self.main_view.setFocus()  # For the arrow keys
 
+    def _on_point_selected(self, index):
+        self.main_view.select_point(index)
+        self.main_view.setFocus()
+
     def set_lines(self, lines):
         """Show another lines plan"""
+        self._lines = lines
+        self.curvature_view.hide()
         for view in self._views:
             view.set_lines(lines)
 
@@ -339,9 +425,17 @@ class PlanViews(QtWidgets.QWidget):
         """Show the control points of a frame"""
         for view in self._views:
             view.select(index, points if view is self.main_view else [])
+        self._frame = self._lines.frames[index]
+        self.curvature_view.set_frame(self._frame)
+        self.curvature_view.select_point(self.main_view.selected_point)
+        self.curvature_view.show()
+        if not self._is_split:
+            self._is_split = True
+            self._splitter.setSizes([2000, 1000])
 
     def update_selected(self, points):
         """Update the selected frame after a change"""
+        self.curvature_view.set_frame(self._frame)
         for view in self._views:
             view.update_selected(points if view is self.main_view else [])
 

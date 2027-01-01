@@ -3,6 +3,8 @@ import sys
 import unittest
 from unittest import mock
 
+import numpy as np
+
 from linesplan import BSpline, Frame
 from linesplan_editor.__main__ import PACKAGES, main
 from linesplan_editor.control import (
@@ -10,6 +12,7 @@ from linesplan_editor.control import (
     move_control_point,
     set_control_points,
 )
+from linesplan_editor.curvature import get_curvature
 
 
 class TestControl(unittest.TestCase):
@@ -47,6 +50,43 @@ class TestControl(unittest.TestCase):
         self.assertEqual([0, -0.1], self.frame.yz[0])
         move_control_point(self.frame, 3, (-1, 1))
         self.assertEqual([0, 1], get_control_points(self.frame)[3])
+
+
+class TestCurvature(unittest.TestCase):
+
+    def test_arc(self):
+        # Round quarter of a circle with radius 2, a straight part and a hollow quarter
+        angles = np.linspace(0, np.pi / 2, 30)
+        arc = np.column_stack((2 * np.sin(angles), 2 - 2 * np.cos(angles)))
+        hollow = np.column_stack((4 - 2 * np.cos(angles), 5 + 2 * np.sin(angles)))
+        frame = Frame(x=0)
+        frame.splines = [
+            BSpline.fit(arc, 8),
+            BSpline([[2, 2], [2, 5]]),
+            BSpline.fit(hollow, 8),
+        ]
+        curves, positions = get_curvature(frame)
+        for (distances, curvature), expected in zip(curves, (0.5, 0, -0.5)):
+            np.testing.assert_allclose(curvature, expected, atol=0.03)
+        for (distances, _), length in zip(curves, (np.pi, 3, np.pi)):
+            self.assertAlmostEqual(length, np.ptp(distances), delta=1e-3)
+        self.assertEqual(len(get_control_points(frame)), len(positions))
+        self.assertTrue(np.all(np.diff(positions) > 0))
+        # Ends of the splines are at the chines
+        self.assertEqual(0, positions[0])
+        for index, (distances, _) in zip((7, 8, 15), curves):
+            self.assertAlmostEqual(distances[-1], positions[index])
+
+    def test_coinciding_points(self):
+        frame = Frame(x=0)
+        frame.splines = [BSpline([[0, 0], [0, 0], [1, 1], [1, 2], [1, 3]])]
+        ((_, curvature),), _ = get_curvature(frame)
+        self.assertTrue(np.isnan(curvature[0]))
+        self.assertTrue(np.all(np.isfinite(curvature[1:])))
+        frame.splines = [BSpline([[1, 1]] * 4)]
+        ((_, curvature),), positions = get_curvature(frame)
+        self.assertTrue(np.all(np.isnan(curvature)))
+        self.assertEqual([0] * 4, positions.tolist())
 
 
 class TestMain(unittest.TestCase):
