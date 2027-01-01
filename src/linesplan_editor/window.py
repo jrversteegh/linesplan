@@ -42,6 +42,7 @@ class Window(QtWidgets.QMainWindow):
         self._lines = None
         self._filename = None
         self._is_fitted = False
+        self._originals = {}
         self._skin = None
         self._selected = None
         self._before = None
@@ -128,6 +129,11 @@ class Window(QtWidgets.QMainWindow):
             if not lines.frames:
                 raise ValueError("File has no frames")
             to_fit = [frame for frame in lines.frames if not frame.splines]
+            originals = {
+                i: [list(point) for point in frame.yz]
+                for i, frame in enumerate(lines.frames)
+                if not frame.splines
+            }
             if len(to_fit) == len(lines.frames):
                 lines.fit_splines()
             else:
@@ -139,6 +145,7 @@ class Window(QtWidgets.QMainWindow):
         self._lines = lines
         self._filename = Path(filename)
         self._is_fitted = bool(to_fit)
+        self._originals = originals
         self._selected = None
         self._undo_stack.clear()
         try:
@@ -197,7 +204,7 @@ class Window(QtWidgets.QMainWindow):
         if index is not None:
             frame = self._lines.frames[index]
             points = get_control_points(frame)
-        self._plan_views.select(index, points)
+        self._plan_views.select(index, points, self._originals.get(index, []))
         self._hull_view.select(index, frame)
 
     def set_points(self, index, points):

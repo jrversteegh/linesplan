@@ -21,7 +21,8 @@ Click a frame in the 2D view to select it. To change it, click one of its contro
 and drag that or move it with the arrow keys. Another click on the point or the frame
 deselects it. The tiles above this view choose the axis to look along. The view below it
 shows the curvature along the selected frame: above the line where the frame is round and
-below it where the frame is hollow.
+below it where the frame is hollow. When the file has no splines yet, small black dots show
+the points to which the splines were fitted.
 
 You'll need [poetry](https://python-poetry.org/docs/) to play with the python module
 and the easiest way to get started is then to inspect the demo notebook:

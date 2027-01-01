@@ -16,6 +16,8 @@ CURVATURE_PEN = pg.mkPen("#404040", width=2)
 POINT_BRUSH = pg.mkBrush("#d1495b")
 POINT_SIZE = 9
 SELECTED_POINT_SIZE = 16
+ORIGINAL_BRUSH = pg.mkBrush("k")
+ORIGINAL_SIZE = 4
 
 # Time in ms before a pressed arrow key repeats and between the repeats
 REPEAT_DELAY = 300
@@ -117,6 +119,16 @@ class ControlPoints(pg.GraphItem):
             self.drag_finished.emit()
 
 
+class OriginalPoints(pg.ScatterPlotItem):
+    """Points of a frame before splines were fitted to it"""
+
+    def __init__(self):
+        super().__init__(size=ORIGINAL_SIZE, pen=None, brush=ORIGINAL_BRUSH)
+
+    def mouseClickEvent(self, event):
+        event.ignore()  # The click is for the frame
+
+
 class PlanView(pg.PlotWidget):
     """View of the lines plan along one of the axes
 
@@ -140,6 +152,7 @@ class PlanView(pg.PlotWidget):
         self._end_curves = []
         self._selected = None
         self._points = []
+        self._originals = []
         self._pressed_keys = set()
         # Repeated key events would pile up when the views are slower than these
         self._repeat_timer = QtCore.QTimer(self)
@@ -151,6 +164,9 @@ class PlanView(pg.PlotWidget):
         self._control_points.drag_finished.connect(self.drag_finished)
         self._control_points.selection_changed.connect(self.selection_changed)
         self.addItem(self._control_points)
+        self._original_points = OriginalPoints()
+        self._original_points.setZValue(7)
+        self.addItem(self._original_points)
 
     @property
     def selected_point(self):
@@ -249,6 +265,7 @@ class PlanView(pg.PlotWidget):
         self._lines = lines
         self._selected = None
         self._points = []
+        self._originals = []
         self._control_points.select(None)
         self._curves = [pg.PlotCurveItem(clickable=True) for _ in lines.frames]
         for i, curve in enumerate(self._curves):
@@ -267,7 +284,12 @@ class PlanView(pg.PlotWidget):
         self._control_points.set_points(
             self._project(self._selected or 0, self._points)
         )
+        self._update_originals()
         self.autoRange()
+
+    def _update_originals(self):
+        points = self._project(self._selected or 0, self._originals)
+        self._original_points.setData(pos=points)
 
     def _update_curve(self, index):
         line = self._project(index, self._lines.frames[index].yz)
@@ -281,14 +303,21 @@ class PlanView(pg.PlotWidget):
             else:
                 curve.setData(line[:, 0], line[:, 2 if self._axis == "Y" else 1])
 
-    def select(self, index, points):
-        """Show the control points of a frame or, with None, of no frame"""
+    def select(self, index, points, originals=()):
+        """Show the points of a frame or, with None, of no frame
+
+        :param index: Index of the frame
+        :param points: Control points
+        :param originals: Points from before the fit of the splines
+        """
         if index != self._selected:
             self._control_points.select(None)
         if self._selected is not None:
             self._curves[self._selected].setPen(FRAME_PEN)
             self._curves[self._selected].setZValue(0)
         self._selected = index
+        self._originals = originals
+        self._update_originals()
         if index is None:
             self._points = []
             self._control_points.set_points([])
@@ -425,10 +454,16 @@ class PlanViews(QtWidgets.QWidget):
         for view in self._views:
             view.set_lines(lines)
 
-    def select(self, index, points):
-        """Show the control points of a frame or, with None, of no frame"""
-        for view in self._views:
-            view.select(index, points if view is self.main_view else [])
+    def select(self, index, points, originals=()):
+        """Show the points of a frame or, with None, of no frame
+
+        :param index: Index of the frame
+        :param points: Control points
+        :param originals: Points from before the fit of the splines
+        """
+        self.main_view.select(index, points, originals)
+        for tile in self.tiles:
+            tile.view.select(index, [])
         if index is None:
             self._frame = None
             self.curvature_view.hide()

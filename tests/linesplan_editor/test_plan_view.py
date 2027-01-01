@@ -176,6 +176,33 @@ class TestPlanViews(unittest.TestCase):
         self.assertFalse(self.views.curvature_view.isHidden())
         self.assertEqual(sizes, self.views._splitter.sizes())
 
+    def test_original_points(self):
+        def get_dots():
+            data = self.view._original_points.data
+            return list(zip(data["x"].tolist(), data["y"].tolist()))
+
+        self.assertEqual([], get_dots())
+        originals = [[0, 0], [1.5, 0.5], [1.9, 3]]
+        self.views.select(0, get_control_points(self.lines.frames[0]), originals)
+        self.assertEqual([(0, 0), (-1.5, 0.5), (-1.9, 3)], get_dots())
+        # A change of the frame doesn't change them
+        self.on_dragged(2, 2, 1.2)
+        self.assertEqual([(0, 0), (-1.5, 0.5), (-1.9, 3)], get_dots())
+        self.views.tiles[1].click()
+        self.assertEqual([(0, 0), (0, 0.5), (0, 3)], get_dots())
+        for tile in self.views.tiles:
+            self.assertEqual(0, len(tile.view._original_points.data))
+        # They don't block a click on the frame
+        clicked = []
+        self.view.frame_clicked.connect(clicked.append)
+        x, y = self.lines.frames[0].yz[4]
+        self.views.tiles[0].click()
+        self.views.select(0, [], [[x, y]])
+        self.click(-x, y)
+        self.assertEqual([0], clicked)
+        self.select(1)
+        self.assertEqual([], get_dots())
+
     def test_curvature_view(self):
         view = self.views.curvature_view
         sizes = self.views._splitter.sizes()
