@@ -11,6 +11,19 @@ LINE_PEN = pg.mkPen("#404040", width=1)
 SELECTED_PEN = pg.mkPen("#00798c", width=2)
 POLYGON_PEN = pg.mkPen("#d1495b", width=1, style=QtCore.Qt.PenStyle.DashLine)
 POINT_BRUSH = pg.mkBrush("#d1495b")
+POINT_SIZE = 9
+SELECTED_POINT_SIZE = 16
+
+# Time in ms before a pressed arrow key repeats and between the repeats
+REPEAT_DELAY = 300
+REPEAT_INTERVAL = 40
+
+ARROW_KEYS = {
+    QtCore.Qt.Key.Key_Left: (-1, 0),
+    QtCore.Qt.Key.Key_Right: (1, 0),
+    QtCore.Qt.Key.Key_Up: (0, 1),
+    QtCore.Qt.Key.Key_Down: (0, -1),
+}
 
 TILE_HEIGHT = 90
 TILE_STYLE = """
@@ -21,29 +34,53 @@ QPushButton:checked { border: 2px solid #00798c; }
 
 
 class ControlPoints(pg.GraphItem):
-    """Control polygon with points that can be dragged"""
+    """Control polygon with points that can be selected and then dragged
+
+    A click on a point selects it and a click on the selected point deselects it."""
 
     drag_started = QtCore.Signal()
     dragged = QtCore.Signal(int, float, float)
     drag_finished = QtCore.Signal()
 
     def __init__(self):
-        self._index = None
+        self.selected = None
+        self._points = np.empty((0, 2))
         self._grab_offset = None
         super().__init__()
+        self.scatter.sigClicked.connect(self._on_clicked)
 
     def set_points(self, points):
-        points = np.asarray(points, dtype=float).reshape(-1, 2)
+        self._points = np.asarray(points, dtype=float).reshape(-1, 2)
+        self._show()
+
+    def select(self, index):
+        """Select a point or, with None, no point"""
+        self.selected = index
+        self._show()
+
+    def _show(self):
+        points = self._points
         indices = np.arange(len(points))
         self.setData(
             pos=points,
             adj=np.column_stack((indices[:-1], indices[1:])),
             pen=POLYGON_PEN,
             symbol="o",
-            size=9,
+            size=np.where(indices == self.selected, SELECTED_POINT_SIZE, POINT_SIZE),
             symbolPen=None,
             symbolBrush=POINT_BRUSH,
         )
+
+    def _on_clicked(self, _, points, event):
+        # Points can overlap. Take the nearest and prefer the one that is selected
+        x, y = event.pos()
+
+        def get_order(point):
+            distance = np.hypot(point.pos().x() - x, point.pos().y() - y)
+            return distance, point.index() != self.selected
+
+        index = int(min(points, key=get_order).index())
+        self.select(None if index == self.selected else index)
 
     def mouseDragEvent(self, event):
         if event.button() != QtCore.Qt.MouseButton.LeftButton:
@@ -52,20 +89,20 @@ class ControlPoints(pg.GraphItem):
         if event.isStart():
             position = event.buttonDownPos()
             points = self.scatter.pointsAt(position)
-            if len(points) == 0:
+            points = [p for p in points if p.index() == self.selected]
+            if not points:
                 event.ignore()
                 return
-            self._index = int(points[0].index())
             self._grab_offset = points[0].pos() - position
             self.drag_started.emit()
-        elif self._index is None:
+        elif self._grab_offset is None:
             event.ignore()
             return
         event.accept()
         position = event.pos() + self._grab_offset
-        self.dragged.emit(self._index, position.x(), position.y())
+        self.dragged.emit(self.selected, position.x(), position.y())
         if event.isFinish():
-            self._index = None
+            self._grab_offset = None
             self.drag_finished.emit()
 
 
@@ -91,6 +128,10 @@ class PlanView(pg.PlotWidget):
         self._end_curves = []
         self._selected = None
         self._points = []
+        self._pressed_keys = set()
+        # Repeated key events would pile up when the views are slower than these
+        self._repeat_timer = QtCore.QTimer(self)
+        self._repeat_timer.timeout.connect(self._on_repeat)
         self._control_points = ControlPoints()
         self._control_points.setZValue(10)
         self._control_points.drag_started.connect(self.drag_started)
@@ -120,6 +161,56 @@ class PlanView(pg.PlotWidget):
             y = vertical
         self.point_dragged.emit(index, y, z)
 
+    def _on_frame_clicked(self, index):
+        self._finish_keys()
+        self.frame_clicked.emit(index)
+
+    def keyPressEvent(self, event):
+        """Move the selected point with an arrow key
+
+        All moves until the release of the key are a single change."""
+        if event.key() not in ARROW_KEYS or self._control_points.selected is None:
+            super().keyPressEvent(event)
+        elif not event.isAutoRepeat():
+            if not self._pressed_keys:
+                self.drag_started.emit()
+            self._pressed_keys.add(event.key())
+            self._move_selected()
+            self._repeat_timer.start(REPEAT_DELAY)
+
+    def _on_repeat(self):
+        self._repeat_timer.setInterval(REPEAT_INTERVAL)
+        self._move_selected()
+
+    def _move_selected(self):
+        """Move the selected point by one pixel in the direction of the pressed keys"""
+        index = self._control_points.selected
+        if index is None:
+            return
+        (position,) = self._project(self._selected, self._points[index])
+        step = np.sum([ARROW_KEYS[key] for key in self._pressed_keys], axis=0)
+        position = position + step * self.getViewBox().viewPixelSize()
+        self._on_dragged(index, *position.tolist())
+
+    def keyReleaseEvent(self, event):
+        if event.key() not in self._pressed_keys:
+            super().keyReleaseEvent(event)
+        elif not event.isAutoRepeat():
+            self._pressed_keys.remove(event.key())
+            if not self._pressed_keys:
+                self._repeat_timer.stop()
+                self.drag_finished.emit()
+
+    def focusOutEvent(self, event):
+        self._finish_keys()
+        super().focusOutEvent(event)
+
+    def _finish_keys(self):
+        if self._pressed_keys:
+            self._pressed_keys.clear()
+            self._repeat_timer.stop()
+            self.drag_finished.emit()
+
     def set_axis(self, axis):
         """Look along another axis"""
         if axis == self._axis:
@@ -135,10 +226,11 @@ class PlanView(pg.PlotWidget):
         self._lines = lines
         self._selected = None
         self._points = []
+        self._control_points.select(None)
         self._curves = [pg.PlotCurveItem(clickable=True) for _ in lines.frames]
         for i, curve in enumerate(self._curves):
             curve.setPen(FRAME_PEN)
-            curve.sigClicked.connect(lambda *_, i=i: self.frame_clicked.emit(i))
+            curve.sigClicked.connect(lambda *_, i=i: self._on_frame_clicked(i))
             self.addItem(curve)
         self._end_curves = [pg.PlotCurveItem(pen=LINE_PEN) for _ in range(3)]
         for curve in self._end_curves:
@@ -168,6 +260,8 @@ class PlanView(pg.PlotWidget):
 
     def select(self, index, points):
         """Show the control points of a frame"""
+        if index != self._selected:
+            self._control_points.select(None)
         if self._selected is not None:
             self._curves[self._selected].setPen(FRAME_PEN)
             self._curves[self._selected].setZValue(0)
@@ -223,7 +317,7 @@ class PlanViews(QtWidgets.QWidget):
         tile_layout = QtWidgets.QHBoxLayout()
         for axis, tile in zip(AXES, self.tiles):
             group.addButton(tile)
-            tile.clicked.connect(lambda *_, axis=axis: self.main_view.set_axis(axis))
+            tile.clicked.connect(lambda *_, axis=axis: self._on_tile_clicked(axis))
             tile_layout.addWidget(tile)
         self.tiles[0].setChecked(True)
         layout = QtWidgets.QVBoxLayout(self)
@@ -231,6 +325,10 @@ class PlanViews(QtWidgets.QWidget):
         layout.addLayout(tile_layout)
         layout.addWidget(self.main_view, 1)
         self._views = [self.main_view] + [tile.view for tile in self.tiles]
+
+    def _on_tile_clicked(self, axis):
+        self.main_view.set_axis(axis)
+        self.main_view.setFocus()  # For the arrow keys
 
     def set_lines(self, lines):
         """Show another lines plan"""

@@ -1,0 +1,159 @@
+import os
+import unittest
+
+import pytest
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+pytest.importorskip("PySide6")
+pg = pytest.importorskip("pyqtgraph")
+
+from pyqtgraph.Qt import QtCore, QtTest
+
+from linesplan import BSpline, Frame, Lines
+from linesplan_editor.control import get_control_points, move_control_point
+from linesplan_editor.plan_view import PlanViews
+
+LEFT = QtCore.Qt.MouseButton.LeftButton
+KEYS = QtCore.Qt.Key
+
+
+class TestPlanViews(unittest.TestCase):
+
+    def setUp(self):
+        self.app = pg.mkQApp()
+        self.lines = Lines()
+        for x in range(4):
+            frame = Frame(x=float(x))
+            frame.splines = [BSpline([[0, 0], [1, 0.2], [2, 1], [2, 2], [1.9, 3]])]
+            frame.update_from_splines()
+            self.lines.frames.append(frame)
+        self.frame = self.lines.frames[3]
+        self.views = PlanViews()
+        self.view = self.views.main_view
+        self.views.resize(600, 700)
+        self.views.show()
+        self.views.set_lines(self.lines)
+        self.events = []
+        self.view.drag_started.connect(lambda: self.events.append("start"))
+        self.view.drag_finished.connect(lambda: self.events.append("finish"))
+        self.view.point_dragged.connect(self.on_dragged)
+        self.select(3)
+        QtTest.QTest.qWait(50)
+
+    def tearDown(self):
+        self.views.close()
+
+    def select(self, index):
+        self.frame = self.lines.frames[index]
+        self.views.select(index, get_control_points(self.frame))
+
+    def on_dragged(self, index, y, z):
+        move_control_point(self.frame, index, (y, z))
+        self.views.update_selected(get_control_points(self.frame))
+
+    def get_selected(self):
+        return self.view._control_points.selected
+
+    def get_pixel(self, x, y):
+        point = self.view.getViewBox().mapViewToScene(QtCore.QPointF(x, y))
+        return self.view.mapFromScene(point)
+
+    def click(self, x, y):
+        QtTest.QTest.mouseClick(self.view.viewport(), LEFT, pos=self.get_pixel(x, y))
+
+    def drag(self, start, end):
+        viewport = self.view.viewport()
+        start, end = self.get_pixel(*start), self.get_pixel(*end)
+        QtTest.QTest.mouseMove(viewport, start)
+        QtTest.QTest.mousePress(viewport, LEFT, pos=start)
+        for i in range(1, 5):
+            QtTest.QTest.mouseMove(viewport, start + (end - start) * i / 4)
+            QtTest.QTest.qWait(10)
+        QtTest.QTest.mouseRelease(viewport, LEFT, pos=end)
+
+    def test_click(self):
+        self.click(2, 1)
+        self.assertEqual(2, self.get_selected())
+        sizes = self.view._control_points.scatter.data["size"]
+        self.assertEqual(2, sizes.argmax())
+        self.assertGreater(sizes[2], sizes[1])
+        self.click(1, 0.2)
+        self.assertEqual(1, self.get_selected())
+        self.click(1, 0.2)
+        self.assertIsNone(self.get_selected())
+        self.assertEqual([], self.events)
+
+    def test_drag(self):
+        points = get_control_points(self.frame)
+        view_range = self.view.viewRange()
+        self.click(2, 1)
+        self.drag((2, 1), (1.8, 1.3))
+        self.assertEqual(["start", "finish"], self.events)
+        moved = get_control_points(self.frame)
+        self.assertAlmostEqual(1.8, moved[2][0], delta=0.02)
+        self.assertAlmostEqual(1.3, moved[2][1], delta=0.02)
+        self.assertEqual(points[:2] + points[3:], moved[:2] + moved[3:])
+        self.assertEqual(2, self.get_selected())
+        self.assertEqual(view_range, self.view.viewRange())
+
+    def test_drag_not_selected(self):
+        points = get_control_points(self.frame)
+        self.drag((2, 1), (1.8, 1.3))
+        self.click(1, 0.2)
+        self.drag((2, 1), (1.8, 1.3))
+        self.assertEqual([], self.events)
+        self.assertEqual(points, get_control_points(self.frame))
+
+    def test_arrow_keys(self):
+        QtTest.QTest.keyClick(self.view, KEYS.Key_Up)
+        self.assertEqual([], self.events)
+        self.click(2, 1)
+        width, height = self.view.getViewBox().viewPixelSize()
+        QtTest.QTest.keyPress(self.view, KEYS.Key_Right)
+        self.assertEqual(["start"], self.events)
+        QtTest.QTest.keyRelease(self.view, KEYS.Key_Right)
+        self.assertEqual(["start", "finish"], self.events)
+        QtTest.QTest.keyClick(self.view, KEYS.Key_Down)
+        y, z = get_control_points(self.frame)[2]
+        self.assertAlmostEqual(2 + width, y)
+        self.assertAlmostEqual(1 - height, z)
+
+    def test_hold_arrow_key(self):
+        self.click(2, 1)
+        width, _ = self.view.getViewBox().viewPixelSize()
+        QtTest.QTest.keyPress(self.view, KEYS.Key_Right)
+        QtTest.QTest.qWait(600)
+        QtTest.QTest.keyRelease(self.view, KEYS.Key_Right)
+        y = get_control_points(self.frame)[2][0]
+        self.assertGreater(y, 2 + 2.5 * width)
+        self.assertEqual(["start", "finish"], self.events)
+        QtTest.QTest.qWait(100)
+        self.assertEqual(y, get_control_points(self.frame)[2][0])
+
+    def test_arrow_keys_directions(self):
+        # The aft frames are on the left, so there the half width increases to the left
+        self.select(0)
+        self.click(-2, 1)
+        QtTest.QTest.keyClick(self.view, KEYS.Key_Left)
+        y, z = get_control_points(self.frame)[2]
+        self.assertGreater(y, 2)
+        self.assertAlmostEqual(1, z)
+        # From the side, points only move up and down
+        self.views.tiles[1].click()
+        self.assertEqual(2, self.get_selected())
+        QtTest.QTest.keyClick(self.view, KEYS.Key_Left)
+        self.assertEqual([y, z], get_control_points(self.frame)[2])
+        QtTest.QTest.keyClick(self.view, KEYS.Key_Up)
+        self.assertEqual(y, get_control_points(self.frame)[2][0])
+        self.assertGreater(get_control_points(self.frame)[2][1], 1)
+
+    def test_other_frame(self):
+        self.click(2, 1)
+        self.select(3)
+        self.assertEqual(2, self.get_selected())
+        self.select(2)
+        self.assertIsNone(self.get_selected())
+
+
+if __name__ == "__main__":
+    unittest.main()
