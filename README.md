@@ -18,10 +18,10 @@ linesplan-editor tests/data/tally_ho.json
 ```
 
 Click a frame in the 2D view to select it. To change it, click one of its control points
-and drag that or move it with the arrow keys. Another click on the point deselects it. The
-tiles above this view choose the axis to look along. The view below it shows the curvature
-along the selected frame: above the line where the frame is round and below it where the
-frame is hollow.
+and drag that or move it with the arrow keys. Another click on the point or the frame
+deselects it. The tiles above this view choose the axis to look along. The view below it
+shows the curvature along the selected frame: above the line where the frame is round and
+below it where the frame is hollow.
 
 You'll need [poetry](https://python-poetry.org/docs/) to play with the python module
 and the easiest way to get started is then to inspect the demo notebook:

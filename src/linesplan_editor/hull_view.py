@@ -60,11 +60,12 @@ class HullView(gl.GLViewWidget):
         )
 
     def select(self, index, frame):
-        """Highlight a frame"""
+        """Highlight a frame or, with None, no frame"""
         previous, self._selected = self._selected, index
         if previous is not None:
             self._lines[previous].setData(color=FRAME_COLOR, width=1)
-        self.update_frame(index, frame)
+        if index is not None:
+            self.update_frame(index, frame)
 
     def update_frame(self, index, frame):
         """Update the line of a frame after a change"""

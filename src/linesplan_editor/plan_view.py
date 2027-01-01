@@ -282,13 +282,17 @@ class PlanView(pg.PlotWidget):
                 curve.setData(line[:, 0], line[:, 2 if self._axis == "Y" else 1])
 
     def select(self, index, points):
-        """Show the control points of a frame"""
+        """Show the control points of a frame or, with None, of no frame"""
         if index != self._selected:
             self._control_points.select(None)
         if self._selected is not None:
             self._curves[self._selected].setPen(FRAME_PEN)
             self._curves[self._selected].setZValue(0)
         self._selected = index
+        if index is None:
+            self._points = []
+            self._control_points.set_points([])
+            return
         self._curves[index].setPen(SELECTED_PEN)
         self._curves[index].setZValue(5)
         self.update_selected(points)
@@ -422,9 +426,13 @@ class PlanViews(QtWidgets.QWidget):
             view.set_lines(lines)
 
     def select(self, index, points):
-        """Show the control points of a frame"""
+        """Show the control points of a frame or, with None, of no frame"""
         for view in self._views:
             view.select(index, points if view is self.main_view else [])
+        if index is None:
+            self._frame = None
+            self.curvature_view.hide()
+            return
         self._frame = self._lines.frames[index]
         self.curvature_view.set_frame(self._frame)
         self.curvature_view.select_point(self.main_view.selected_point)

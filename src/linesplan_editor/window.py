@@ -48,7 +48,7 @@ class Window(QtWidgets.QMainWindow):
 
         self._plan_views = PlanViews()
         main_view = self._plan_views.main_view
-        main_view.frame_clicked.connect(self.select)
+        main_view.frame_clicked.connect(self._on_frame_clicked)
         main_view.drag_started.connect(self._on_drag_started)
         main_view.point_dragged.connect(self._on_point_dragged)
         main_view.drag_finished.connect(self._on_drag_finished)
@@ -187,11 +187,17 @@ class Window(QtWidgets.QMainWindow):
         self._undo_stack.setClean()
         self._update_title()
 
+    def _on_frame_clicked(self, index):
+        self.select(None if index == self._selected else index)
+
     def select(self, index):
-        """Select the frame to edit"""
+        """Select the frame to edit or, with None, no frame"""
         self._selected = index
-        frame = self._lines.frames[index]
-        self._plan_views.select(index, get_control_points(frame))
+        frame, points = None, []
+        if index is not None:
+            frame = self._lines.frames[index]
+            points = get_control_points(frame)
+        self._plan_views.select(index, points)
         self._hull_view.select(index, frame)
 
     def set_points(self, index, points):

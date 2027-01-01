@@ -157,6 +157,25 @@ class TestPlanViews(unittest.TestCase):
         self.select(2)
         self.assertIsNone(self.get_selected())
 
+    def test_deselect_frame(self):
+        clicked = []
+        self.view.frame_clicked.connect(clicked.append)
+        x, y = self.frame.yz[4]
+        self.click(x, y)
+        self.assertEqual([3], clicked)
+        self.click(2, 1)
+        sizes = self.views._splitter.sizes()
+        self.views.select(None, [])
+        self.assertIsNone(self.get_selected())
+        self.assertEqual(0, len(self.view._control_points.scatter.data))
+        self.assertTrue(self.views.curvature_view.isHidden())
+        QtTest.QTest.keyClick(self.view, KEYS.Key_Up)
+        self.views.tiles[1].click()
+        self.assertEqual([], self.events)
+        self.select(3)
+        self.assertFalse(self.views.curvature_view.isHidden())
+        self.assertEqual(sizes, self.views._splitter.sizes())
+
     def test_curvature_view(self):
         view = self.views.curvature_view
         sizes = self.views._splitter.sizes()
