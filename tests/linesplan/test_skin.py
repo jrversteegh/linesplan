@@ -166,7 +166,7 @@ class TestSkin(unittest.TestCase):
         skin = Skin(self.lines)
         counts = []
         for skin.row_distance in (0.2, 0.1):
-            counts.append(sum(len(t) for _, t in skin.get_patches()))
+            counts.append(sum(len(t) for _, t in skin.get_patches(False)))
         self.assertAlmostEqual(4, counts[1] / counts[0], delta=0.6)
 
 
@@ -502,8 +502,8 @@ class TestBulwark(ClosedMeshTest):
             frame.chines = [1, 2]
             self.lines.add_frame(frame)
         self.lines.gunwale = Gunwale([[0, 1, 1.4], [8, 1, 1.4]], 0.1, 0.05)
-        # Of the cross section on one side: the wall and the slope below the gunwale
-        self.area = 0.4 * 0.05 + 0.05**2 / 2
+        # Of the cross section on one side: the wall and the wider part of the gunwale
+        self.area = 0.4 * 0.05 + 0.05**2
 
     def get_mesh(self, lines=None, size=0.1):
         """Get mesh, which is always closed, and the volume of the bulwark"""
@@ -520,7 +520,7 @@ class TestBulwark(ClosedMeshTest):
         self.assertAlmostEqual(2 * 8 * self.area, volume)
         np.testing.assert_allclose(vertices.max(axis=0), [8, 1, 1.4])
         corners = {(y, z) for y, z in vertices[vertices[:, 2] > 1.01][:, 1:].round(6)}
-        expected = {(1, 1.4), (0.9, 1.4), (0.95, 1.35)}
+        expected = {(1, 1.4), (0.9, 1.4), (0.9, 1.35), (0.95, 1.35)}
         self.assertEqual(expected | {(-y, z) for y, z in expected}, corners)
         # The deck ends at the bulwark
         deck = vertices[(vertices[:, 2] == 1) & (np.abs(vertices[:, 1]) < 0.999)]
@@ -528,7 +528,7 @@ class TestBulwark(ClosedMeshTest):
 
     def test_narrow(self):
         """Gunwale that isn't wider than the bulwark"""
-        for width, area in ((0.05, 0.02), (0.02, 0.02 - 0.03**2 / 2)):
+        for width, area in ((0.05, 0.02), (0.02, 0.02 - 0.03 * 0.05)):
             self.lines.gunwale.width = width
             self.assertAlmostEqual(2 * 8 * area, self.get_mesh()[1])
 
@@ -537,6 +537,30 @@ class TestBulwark(ClosedMeshTest):
         gunwale = self.lines.gunwale
         gunwale.points, gunwale.width = [[0, 1.3, 1.4], [8, 1.3, 1.4]], 0.0625
         self.assertAlmostEqual(2 * 8 * 0.0625 * 0.4, self.get_mesh()[1])
+
+    def test_low(self):
+        """Gunwale that isn't higher above the deck than its own height"""
+        self.lines.gunwale.points = [[0, 1, 1.03], [8, 1, 1.03]]
+        self.assertAlmostEqual(2 * 8 * 0.1 * 0.03, self.get_mesh()[1])
+
+    def test_stern(self):
+        """Gunwale that continues to the center line at the stern"""
+        gunwale = self.lines.gunwale
+        points = [[0, 0, 1.4], [0, 1, 1.4], [8, 1, 1.4]]
+        gunwale.chines = [1]
+        wall = 0.35 * 0.05 * (2 * 8 + 1.9)
+        for gunwale.points in (points, points[::-1]):
+            vertices, volume = self.get_mesh()
+            self.assertAlmostEqual(wall + 0.05 * 0.1 * (2 * 8 + 1.8), volume)
+            center = vertices[(vertices[:, 1] == 0) & (vertices[:, 0] < 1)]
+            actual = {(x, z) for x, _, z in center.round(6) if z > 1}
+            self.assertEqual({(0, 1.4), (0.1, 1.4), (0.1, 1.35), (0.05, 1.35)}, actual)
+        # Higher in the middle and with a slope
+        gunwale.points = [[-0.3, 0, 1.6], [-0.2, 0.5, 1.5], [-0.1, 1, 1.4], [8, 1, 1.4]]
+        gunwale.chines = [2]
+        vertices, _ = self.get_mesh()
+        self.assertAlmostEqual(-0.3, vertices[:, 0].min())
+        self.assertAlmostEqual(1.6, vertices[:, 2].max())
 
     def test_short(self):
         for points in ([[3, 1, 1.4], [6.123, 1, 1.4]], [[6.123, 1, 1.4], [3, 1, 1.4]]):
@@ -592,6 +616,11 @@ class TestBulwark(ClosedMeshTest):
         self.lines.gunwale.points = [[10, 1, 1.4], [12, 1, 1.4]]
         with self.assertRaisesRegex(ValueError, "Gunwale should be above"):
             Skin(self.lines, 0.1).get_mesh()
+        # Inside the other side of the bulwark
+        self.lines.gunwale = Gunwale([[0, 0, 1.4], [0, 1, 1.4], [8, 1, 1.4]], 1.1, 0.05)
+        self.lines.gunwale.chines = [1]
+        with self.assertRaisesRegex(ValueError, "too thick"):
+            Skin(self.lines, 0.1).get_mesh()
         # Closed frame without a corner at the deck
         self.lines.gunwale.points = [[0, 1, 1.4], [8, 1, 1.4]]
         for frame in self.lines.frames:
@@ -604,18 +633,23 @@ class TestBulwark(ClosedMeshTest):
         lines = load_lines_plan(scriptdir / "../data/tally_ho.json")
         lines.fit_splines()
         gunwale = lines.gunwale
-        self.assertEqual((0.2, 0.1), (gunwale.width, gunwale.bulwark_thickness))
+        self.assertEqual((0.15, 0.1), (gunwale.width, gunwale.bulwark_thickness))
         line = np.array(gunwale.xyz)
+        # The stern continues the flat transom
+        stern = line[: gunwale.chines[0] + 1]
+        bottom, *_, top = np.array(lines.transom.xyz)
+        slope = (top - bottom)[0] / (top - bottom)[2]
+        expected = top[0] + (stern[:, 2] - top[2]) * slope
+        np.testing.assert_allclose(stern[:, 0], expected, atol=1e-3)
         edge = np.array([frame.yz[frame.get_deck_index()] for frame in lines.frames])
-        height = np.mean(line[1:-1, 2] - edge[:, 1])
+        height = np.mean(line[len(stern) : -1, 2] - edge[:, 1])
         length = 2 * np.hypot(*np.diff(line[:, :2], axis=0).T).sum()
         # The last one is thinner than half the width of the stem
-        for width, thickness in ((0.2, 0.1), (0.05, 0.05), (0.03, 0.05), (0.01, 0.01)):
+        for width, thickness in ((0.15, 0.1), (0.05, 0.05), (0.03, 0.05), (0.01, 0.01)):
             with self.subTest(width=width, thickness=thickness):
                 gunwale.width, gunwale.bulwark_thickness = width, thickness
                 vertices, volume = self.get_mesh(lines, 0.08)
-                slope = (width - thickness) * abs(width - thickness) / 2
-                area = height * thickness + slope
+                area = height * thickness + (width - thickness) * thickness
                 self.assertAlmostEqual(1, volume / (length * area), delta=0.07)
                 self.assertAlmostEqual(line[:, 2].max(), vertices[:, 2].max())
                 self.assertAlmostEqual(line[:, 0].min(), vertices[:, 0].min())

@@ -34,7 +34,6 @@ class TestModel(unittest.TestCase):
         with open(filename) as f:
             self.assertEqual(21, len(json.load(f)["frames"]))
 
-
     def test_gap(self):
         # There is nothing between two points on the center line
         lines = Lines()
@@ -128,7 +127,7 @@ class TestStl(unittest.TestCase):
         self.assertGreater(np.sum(a * np.cross(b, c)), 0)  # Faces point outwards
 
     def test_tally_ho(self):
-        self.check_stl("tally_ho", [287.8, 78.6, 79.4])
+        self.check_stl("tally_ho", [289.0, 78.6, 79.4])
 
     def test_grendel(self):
         self.check_stl("grendel_sailer", [178.0, 51.0, 28.6])

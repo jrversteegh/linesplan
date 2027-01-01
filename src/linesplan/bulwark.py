@@ -20,25 +20,36 @@ ITERATIONS = 3
 class Bulwark:
     """One side of the bulwark as a solid wall on the deck
 
-    The gunwale is the flat top of the bulwark. It starts at the gunwale line and its
-    width is towards the center line, like the thickness of the wall. Where the gunwale
-    is wider than the wall, the surface below it has a slope of 45 degrees.
+    The gunwale is the top of the bulwark. Its cross section is a rectangle that's as
+    high as the wall is thick and leans like the wall does. It starts at the gunwale line
+    and its width is towards the center line, like the thickness of the wall.
+
+    When the gunwale line starts on the center line, the part until its first chine is
+    on the stern. The bulwark is on the edge of the deck there as well.
     """
 
-    def __init__(self, gunwale, edge):
+    def __init__(self, gunwale, edge, stern):
         """Create bulwark
 
         :param gunwale: Gunwale of the lines plan
         :param edge: Points on the edge of the deck, from stern to bow
-        :raises ValueError: When the gunwale is below the edge of the deck
+        :param stern: Points on the edge of the deck at the stern, from the first point
+            of the other edge to the center line
+        :raises ValueError: When the gunwale is below the edge of the deck or there is
+            no space for the bulwark
         """
         line = np.array(gunwale.to_line())
         corners = np.array(gunwale.coordinates)[[0, *gunwale.chines, -1]]
         if line[0, X] > line[-1, X]:
             line, corners = line[::-1], corners[::-1]
+        self._stern = None
+        if line[0, Y] < 1e-6 < stern[0, Y] and len(corners) > 2:
+            i = np.argmin(np.linalg.norm(line - corners[1], axis=1))
+            self._stern = stern[::-1], _get_stern_line(line[: i + 1], stern[::-1])
+            line, corners = line[i:], corners[1:]
         line[:, X] = np.maximum.accumulate(line[:, X])
         ends = [_find_foot(edge, line[i]) for i in (0, -1)]
-        if ends[1] - ends[0] < 1e-6:
+        if ends[1] - ends[0] < 1e-6 or (self._stern and ends[0] > edge[0, X]):
             raise ValueError("Gunwale should be above the deck")
 
         # Also points where the bulwark starts and ends and at the corners in the gunwale
@@ -68,33 +79,44 @@ class Bulwark:
         xs = np.interp(edge[rows, X], ends, line[[0, -1], X])
         top = np.column_stack([np.interp(xs, line[:, X], c) for c in line.T])
         top[-1] = line[-1]
-        heights = top[:, Z] - edge[rows, Z]
-        if heights.min() < -1e-6:
-            x = float(edge[rows, X][np.argmin(heights)])
-            raise ValueError(f"Gunwale is below the edge of the deck at x={x:.3f}")
-
-        # In horizontal direction, a sloping wall is thicker
-        slopes = (top[:, Y] - edge[rows, Y]) / np.maximum(heights, 1e-6)
         thickness = np.full(len(edge), float(gunwale.bulwark_thickness))
-        thickness[rows] *= np.minimum(np.hypot(1.0, slopes), MAX_SLOPE)
+        factors, drops = self._get_heights(gunwale, edge[rows], top, Y)
+        thickness[rows] *= factors
+
+        # Lines on the inside at the top and bottom of the gunwale and at the top and
+        # foot of the wall. Y is negative where the other side is in the way
+        low = _lower(top, edge[rows], drops)
         width = np.full(len(top), float(gunwale.width))
+        lines = []
+        for outside, distances in (
+            (top, width),
+            (low, width),
+            (low, thickness[rows]),
+            (edge, thickness),
+        ):
+            lines.append(outside.copy())
+            lines[-1][:, Y] = _get_inside(outside, distances)
+        stern_lines = []
+        if self._stern:
+            edge2, top2 = self._stern
+            factors, drops = self._get_heights(gunwale, edge2, top2, X)
+            low2 = _lower(top2, edge2, drops)
+            width = np.full(len(top2), float(gunwale.width))
+            wall = gunwale.bulwark_thickness * factors
+            for i, (outside, distances) in enumerate(
+                ((top2, width), (low2, width), (low2, wall), (edge2, wall))
+            ):
+                lines[i], stern_line = _turn_corner(lines[i], outside, distances)
+                stern_lines.append(stern_line)
+        *others, foot = lines
 
-        # Fraction of the height where the surface below the gunwale reaches the wall
-        slope = np.abs(width - thickness[rows]) / np.maximum(heights, 1e-9)
-        slope = np.clip(slope, 0.0, 1.0)
-
-        # Y of the inside of the gunwale, the top of the wall below it and its foot. These
-        # are negative where the other side of the bulwark is in the way
-        foot = _get_inside(edge, thickness)
-        inside, wall = (_get_inside(top, d) for d in (width, thickness[rows]))
-        wall += (foot[rows] - wall) * slope
         margin = MARGIN * self._size
         crossings = []
-        for xs, ys in (
+        for xs, line in (
             (edge[:, X], foot),
-            (edge[rows, X], inside),
-            (edge[rows, X], wall),
+            *((edge[rows, X], line) for line in others),
         ):
+            ys = line[:, Y]
             i = np.flatnonzero(ys[:-1] * ys[1:] < 0.0)
             fractions = ys[i] / (ys[i] - ys[i + 1])
             crossings += (xs[i] + (xs[i + 1] - xs[i]) * fractions).tolist()
@@ -105,26 +127,51 @@ class Bulwark:
                     ys[end] = margin
 
         self.edge = edge
-        self.foot = np.column_stack((edge[:, X], np.maximum(foot, 0.0), edge[:, Z]))
-        self._top, self._slope = top, slope
-        self._inside = inside, wall, foot[rows]
+        self.foot = np.maximum(foot, [-np.inf, 0.0, -np.inf])
+        self.stern_foot = stern_lines[-1] if self._stern else None
+        self._lines = top, *others, foot[rows, Y]
+        self._stern_lines = stern_lines
         return crossings
+
+    @staticmethod
+    def _get_heights(gunwale, edge, top, axis):
+        """Get what depends on the height of the gunwale above the edge of the deck
+
+        :param axis: Axis perpendicular to the wall
+        :return: Tuple of the factors between the thickness of the wall in horizontal
+            direction and its real thickness and the heights of the gunwale itself
+        """
+        heights = top[:, Z] - edge[:, Z]
+        if heights.min() < -1e-6:
+            x = float(edge[np.argmin(heights), X])
+            raise ValueError(f"Gunwale is below the edge of the deck at x={x:.3f}")
+        slopes = (top[:, axis] - edge[:, axis]) / np.maximum(heights, 1e-6)
+        factors = np.minimum(np.hypot(1.0, slopes), MAX_SLOPE)
+        return factors, np.clip(heights, 0.0, gunwale.bulwark_thickness)
 
     def get_patch(self):
         """Get points and triangles of the bulwark and the deck edge beyond it"""
         rows = slice(self.first, self.last + 1)
         # Lines around the cross section, from the edge of the deck to the foot
-        foot = self.foot[rows]
-        wall = self._top + (foot - self._top) * self._slope[:, None]
-        corners = [line.copy() for line in (self._top, wall, foot)]
-        for line, ys in zip(corners, self._inside):
-            line[:, Y] = ys
-        inside, wall, foot = corners
-        lines = [self.edge[rows], self._top, inside, _get_center(inside, wall)]
-        lines += [wall, _get_center(wall, foot), foot]
+        *lines, ys = self._lines
+        foot = self.foot[rows].copy()
+        foot[:, Y] = ys
+        lines = [self.edge[rows], *lines, foot]
+        parts = [slice(None)]
+        if self._stern:
+            stern = [*self._stern, *self._stern_lines]
+            lines = [np.concatenate((s[:-1], line)) for s, line in zip(stern, lines)]
+            count = len(stern[0])
+            parts = [slice(count), slice(count - 1, None)]
+        edge, top, inside, below, wall, foot = lines
+        lines = [edge, top, inside, _get_center(inside, below), below]
+        lines += [_get_center(below, wall), wall, _get_center(wall, foot), foot]
+        # All corners of the cross section are visible from the one on the inside
+        corners = np.where(below[:, Y] < wall[:, Y], 6, 4)
         lines = [np.maximum(line, [-np.inf, 0.0, -np.inf]) for line in lines]
         # Every surface has its own points, because there are corners between these
-        strips = list(zip(lines[:-1], lines[1:]))
+        pairs = list(zip(lines[:-1], lines[1:]))
+        strips = [(a[part], b[part]) for a, b in pairs for part in parts]
         for part in (slice(0, self.first + 1), slice(self.last, None)):
             strips.append((self.edge[part], self.foot[part]))
         points, triangles, count = [], [], 0
@@ -134,8 +181,10 @@ class Bulwark:
             triangles.append(_get_strip(*index))
             count += index.size
         for row, step in ((0, -1), (-1, 1)):
-            # From the top of the wall, all other corners are visible
-            points.append([line[row] for line in lines[4:] + lines[:4]])
+            if row == 0 and self._stern:
+                continue  # The other side continues there
+            i = corners[row]
+            points.append([line[row] for line in lines[i:] + lines[:i]])
             end = [[0, i, i + 1] for i in range(1, len(lines) - 1)]
             triangles.append(np.array(end)[:, ::step] + count)
             count += len(lines)
@@ -151,6 +200,56 @@ def _find_foot(edge, point):
     if abs(edge[i, X] - point[X]) <= max(point[Z] - edge[i, Z], 1e-6):
         return edge[i, X]
     return float(np.clip(point[X], edge[0, X], edge[-1, X]))
+
+
+def _get_stern_line(line, edge):
+    """Get points on the gunwale above those on the edge of the deck at the stern
+
+    :param line: Points on the gunwale, from the center line to the corner
+    :param edge: Points on the edge of the deck in the same direction
+    """
+    ys = edge[:, Y] * line[-1, Y] / edge[-1, Y]
+    positions = np.maximum.accumulate(line[:, Y])
+    result = np.column_stack([np.interp(ys, positions, c) for c in line.T])
+    result[:, Y] = ys
+    result[-1] = line[-1]
+    return result
+
+
+def _turn_corner(line, outside, distances):
+    """Let the insides of the bulwark on the side and on the stern meet at the corner
+
+    :param line: Points on the inside on the side, from stern to bow
+    :param outside: Points on the outside on the stern, from the center to the corner
+    :param distances: Horizontal distances from the outside to the inside on the stern
+    :return: Tuple of points on the inside on the side and on the stern. The last one of
+        the stern is the first one of the side
+    """
+    ys = outside[:, Y]
+    xs = -_get_inside(np.column_stack((ys, -outside[:, X])), distances)
+    beyond = line[:, X] - np.interp(line[:, Y], ys, xs)
+    i = int(np.argmax(beyond > 0.0))
+    fraction = beyond[i - 1] / (beyond[i - 1] - beyond[i]) if i else 0.0
+    corner = line[i - 1] + (line[i] - line[i - 1]) * fraction
+    if i == 0 or corner[Y] <= 0.0:
+        raise ValueError("Bulwark is too thick for the stern")
+    # The points near the corner move as well, so these remain at regular distances
+    shift = corner[X] - line[0, X]
+    side = line.copy()
+    side[:, X] += shift * np.clip(1.0 - (line[:, X] - line[0, X]) / (4.0 * shift), 0, 1)
+    side[:, Y] = np.interp(side[:, X], line[:, X], line[:, Y])
+    side[0, :Z] = corner[:Z]
+    stern = outside.copy()
+    stern[:, Y] = ys * corner[Y] / ys[-1]
+    stern[:, X] = np.interp(stern[:, Y], ys, xs)
+    stern[-1] = side[0]
+    return side, stern
+
+
+def _lower(top, edge, drops):
+    """Get points on the outside of the wall at vertical distances below the top"""
+    heights = np.maximum(top[:, Z] - edge[:, Z], 1e-9)
+    return top + (edge - top) * np.clip(drops / heights, 0.0, 1.0)[:, None]
 
 
 def _insert(edge, xs, spacing):

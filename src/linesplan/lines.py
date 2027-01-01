@@ -640,14 +640,17 @@ class Gunwale(Curve):
     """Top of the bulwark: a curve with [x, y, z] points above the deck line
 
     The bulwark is the wall between the edge of the deck and this line. The gunwale can
-    be shorter than the deck line. In that case, there's only a bulwark below it."""
+    be shorter than the deck line. In that case, there's only a bulwark below it.
+
+    When it starts on the center line, the part until the first chine is above the edge
+    of the deck at the stern."""
 
     def __init__(self, points=(), width=0.2, bulwark_thickness=0.1):
         """Create gunwale
 
-        :param width: Width of the flat top of the bulwark, from the points towards the
-            center line
-        :param bulwark_thickness: Thickness of the bulwark below the gunwale
+        :param width: Width of the cross section, from the points towards the center
+        :param bulwark_thickness: Thickness of the bulwark below the gunwale and height
+            of the cross section of the gunwale
         """
         super().__init__(points)
         self.width = float(width)

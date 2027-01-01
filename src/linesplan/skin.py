@@ -256,7 +256,7 @@ class Skin:
             deck = self._get_side_count()
             if deck == len(frames[0]):
                 raise ValueError("Gunwale needs frames with a deck")
-            bulwark = Bulwark(self.lines.gunwale, sides[deck])
+            bulwark = Bulwark(self.lines.gunwale, sides[deck], samples[0][deck])
             sides[deck] = bulwark.edge
             deck_boundary = self._end_deck(
                 bulwark, sides[-1], guides[deck], [end[deck] for end in ends], samples
@@ -266,6 +266,9 @@ class Skin:
             edge = None
             if has_bulwark and i == deck:
                 edge, boundary = bulwark.foot, deck_boundary
+                if bulwark.stern_foot is not None:
+                    edge = np.concatenate((bulwark.stern_foot, edge))
+                    edge[:, X] = np.maximum.accumulate(edge[:, X])
             else:
                 boundary = _join(
                     sides[i], samples[1][i], sides[i + 1][::-1], samples[0][i][::-1]
@@ -300,7 +303,7 @@ class Skin:
         stops = []
         for line, row in zip(ends, (0, -1)):
             stops.append(None)
-            if line[0, Y] < 1e-9:
+            if line[0, Y] < 1e-9 or (row == 0 and bulwark.stern_foot is not None):
                 continue
             stops[-1] = _interpolate(foot[row, [Y]], line[::-1, Y], line[::-1])[0]
             shift = stops[-1][X] - foot[row, X]
@@ -308,16 +311,19 @@ class Skin:
             reach = max(4.0 * abs(shift), 1e-9)
             foot[:, X] += shift * np.clip(1.0 - distances / reach, 0.0, 1.0)
 
-        xs = foot[:, X]
-        points = [_get_points_at(xs, edge), _get_points_at(xs, center)]
-        for guide in guides:
-            points.append(_get_points_at(xs, guide.line))
-            points[-1][~guide.is_used(xs)] = np.nan
-        for i, section in enumerate(np.stack(points, axis=1)):
-            section = section[~np.isnan(section[:, 0])]
-            if len(section):
-                section = section[np.argsort(section[:, 0], kind="stable")]
-                foot[i, Z] = np.interp(foot[i, Y], *section.T)
+        for line in (foot, bulwark.stern_foot):
+            if line is None:
+                continue
+            xs = line[:, X]
+            points = [_get_points_at(xs, edge), _get_points_at(xs, center)]
+            for guide in guides:
+                points.append(_get_points_at(xs, guide.line))
+                points[-1][~guide.is_used(xs)] = np.nan
+            for i, section in enumerate(np.stack(points, axis=1)):
+                section = section[~np.isnan(section[:, 0])]
+                if len(section):
+                    section = section[np.argsort(section[:, 0], kind="stable")]
+                    line[i, Z] = np.interp(line[i, Y], *section.T)
         for i, (line, stop) in enumerate(zip(ends, stops)):
             if stop is not None:
                 foot[-i] = stop
@@ -340,6 +346,9 @@ class Skin:
             center, stops[0] = center[center[:, X] > foot[first, X] + 1e-6], None
         if foot[last, Y] == 0.0:
             center, stops[1] = center[center[:, X] < foot[last, X] - 1e-6], None
+        if bulwark.stern_foot is not None:
+            stops[0] = bulwark.stern_foot[::-1]
+            center = center[center[:, X] > stops[0][-1, X] + 1e-6]
         stern, bow = (foot[:0] if stop is None else stop for stop in stops)
         return _join(foot[first : last + 1], bow, center[::-1], stern[::-1])
 
