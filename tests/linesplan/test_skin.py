@@ -244,6 +244,41 @@ class TestMesh(ClosedMeshTest):
             self.assertTrue(np.all(points[triangles, 1].max(axis=1) > 0))
 
 
+class TestBulb(ClosedMeshTest):
+    """Hull with a center line that turns back between the frames, at a bulb"""
+
+    def test_center_line(self):
+        lines = load_lines_plan(scriptdir / "../data/smit_singapore.json")
+        skin = Skin(lines)
+        self.check_closed(*skin.get_mesh())
+        # Points on the edges where the surface ends on the center line
+        steps = np.linspace(0, 1, 20)[:, None, None]
+        ends = []
+        for points, triangles in skin.get_patches()[: skin._get_side_count()]:
+            edges = points[triangles[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2)]
+            edges = edges[np.all(edges[:, :, 1] == 0, axis=1)][:, :, [0, 2]]
+            ends += (
+                (edges[:, 0] * (1 - steps) + edges[:, 1] * steps)
+                .reshape(-1, 2)
+                .tolist()
+            )
+        bottom, _ = lines.center_line.split_deck()
+        line = np.array(bottom.to_line())
+        lengths = np.linalg.norm(np.diff(line, axis=0), axis=1)
+        lengths = np.concatenate(([0.0], np.cumsum(lengths)))
+        at = np.arange(0.0, lengths[-1], 0.02)
+        line = np.column_stack([np.interp(at, lengths, c) for c in line.T])
+        for part, low, high in (("skeg", -0.6, 0.2), ("bulb and stem", 64, 69)):
+            with self.subTest(part=part):
+                points, others = (
+                    p[(p[:, 0] > low) & (p[:, 0] < high)]
+                    for p in (np.array(ends), line)
+                )
+                distances = np.linalg.norm(points[:, None] - others, axis=2)
+                self.assertLess(distances.min(axis=0).max(), 0.05)
+                self.assertLess(distances.min(axis=1).max(), 0.05)
+
+
 class TestCut(unittest.TestCase):
 
     def setUp(self):

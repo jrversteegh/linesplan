@@ -24,7 +24,8 @@ class Skin:
     that have splines.
 
     If the lines plan has a center line, the bottom of the surface follows it between
-    the frames. The deck does the same when the center line continues along the deck.
+    the frames, also where it turns back, like at a bulb. The deck does the same when the
+    center line continues along the deck.
     Beyond the first and last frame, the surface continues to the transom and the center
     line, if the lines plan has these. On the center line, the lowest chines end at the
     chines of the center line, the next at the chines of the deck line and others where
@@ -75,11 +76,15 @@ class Skin:
         n = self.segments_x
         self._xs = np.interp(np.arange((len(xs) - 1) * n + 1) / n, range(len(xs)), xs)
         self._frame_rows = np.arange(len(xs)) * n
-        # Move rows to the corners in the center line
+        # Move rows to where the center line has a corner or turns back
         if self.lines.center_line:
             others = np.setdiff1d(np.arange(len(self._xs)), self._frame_rows)
-            for c in self.lines.center_line.chines:
-                x = self.lines.center_line.xz[c][0]
+            points = self.lines.center_line.xz
+            stops = [points[c][0] for c in self.lines.center_line.chines]
+            bottom, _ = self.lines.center_line.split_deck()
+            for branch in self._get_branches(bottom.to_line()):
+                stops += branch[[0, -1], 0].tolist()
+            for x in stops:
                 if xs[0] < x < xs[-1] and np.abs(xs - x).min() > self.tolerance:
                     i = others[np.argmin(np.abs(self._xs[others] - x))]
                     if self._xs[i - 1] < x < self._xs[i + 1]:
@@ -214,6 +219,7 @@ class Skin:
         self._bottom, self._deck = None, None
         if self.lines.center_line:
             self._bottom, self._deck = self.lines.center_line.split_deck()
+            self._bottom_line = np.asarray(self._bottom.to_line())
         frames = [_to_3d(frame) for frame in self.lines.frames]
         self._is_open = [any(points[i, Y] > 1e-6 for points in frames) for i in (0, -1)]
         frames = [
@@ -245,7 +251,10 @@ class Skin:
                 lines, rows = [*lines, ends[1][i]], [*rows, len(edges) - 1]
             is_frame = [row in frame_rows for row in rows]
             outlines[i] = lines
-            guides[i] = self._get_guides(edges[:, [i, i + 1]], lines, rows, is_frame)
+            pair = edges[:, [i, i + 1]]
+            guides[i] = self._get_guides(pair, lines, rows, is_frame)
+            if self._bottom and i < self._get_side_count():
+                guides[i] += self._get_center_guides(pair, frames, i)
         if curves:
             self._follow_curves(curves, edges, ends, guides, outlines)
 
@@ -390,7 +399,7 @@ class Skin:
         edges[:, [0, -1], Y] = 0.0
         for column in range(edges.shape[1]):
             _keep_on_center(self._xs, edges[:, column, Y], corners[:, column, [X, Y]])
-        edges[:, :, Z] += self._get_keel_shift(edges[:, :, Z])
+        self._follow_bottom(edges, corners)
         self._follow_deck(edges)
         slopes = np.tensordot(self._end_slopes, corners, axes=1)
 
@@ -417,28 +426,113 @@ class Skin:
             parts.append(bow)
         return np.concatenate(parts), ends, rows.tolist()
 
-    def _get_keel_shift(self, z):
-        """Get vertical shift that makes the bottom follow the center line
+    def _get_branches(self, center_line):
+        """Get parts of the center line between the frames, on which it doesn't turn back
 
-        The frames don't shift. The shift only affects edges close to the bottom.
+        :param center_line: Points (x, z) on the center line without the deck
+        :return: List of arrays with points in order of x position. The first one is the
+            keel
+        """
+        # Leave out the parts beyond the frames
+        xs = self._frame_xs
+        points = np.asarray(center_line)
+        inside = np.flatnonzero((points[:, 0] > xs[0]) & (points[:, 0] < xs[-1]))
+        if len(inside) == 0:
+            return []
+        points = points[max(inside[0] - 1, 0) : inside[-1] + 2]
+        steps = np.diff(points[:, 0])
+        rows = np.flatnonzero(np.abs(steps) > 1e-9)
+        is_back = steps[rows] < 0.0
+        turns = rows[1:][is_back[1:] != is_back[:-1]].tolist()
+        ends = [0, *turns, len(points) - 1]
+        branches = [points[i : j + 1] for i, j in zip(ends[:-1], ends[1:])]
+        return [b if b[0, 0] <= b[-1, 0] else b[::-1] for b in branches]
+
+    def _follow_bottom(self, edges, corners):
+        """Let edges at the bottom follow the center line between the frames
+
+        These are the lowest edge and those close to it. At the frames, these don't move.
+
+        :param edges: Edges between the frames. These are changed
+        :param corners: Points of the frames on the edges
         """
         if not self._bottom:
-            return 0.0
-        points = np.asarray(self._bottom.to_line())
-        # Leave out the parts beyond the frames
-        xs = self._xs
-        inside = (points[:, 0] > xs[0]) & (points[:, 0] < xs[-1])
-        if not inside.any():
-            return 0.0
-        first, last = np.flatnonzero(inside)[[0, -1]]
-        points = points[max(first - 1, 0) : last + 2]
-        if np.any(np.diff(points[:, 0]) <= 0.0):
-            return 0.0  # Center line has more than one height at the same position
-        shift = np.interp(xs, points[:, 0], points[:, 1]) - z[:, 0]
-        rows = self._frame_rows
-        shift -= np.interp(xs, xs[rows], shift[rows])
-        reach = np.maximum(4.0 * np.abs(shift), 1e-9)[:, None]
-        return shift[:, None] * np.clip(1.0 - (z - z[:, :1]) / reach, 0.0, 1.0)
+            return
+        branches = self._get_branches(self._bottom_line)
+        if not branches:
+            return
+        xs, rows, frame_xs = self._xs, self._frame_rows, self._frame_xs
+        keel = branches[0]
+        # There's no keel forward of the tip of a bulb
+        last = keel[-1, 0] if len(branches) > 1 else frame_xs[-1]
+        has_keel = frame_xs <= last
+        offsets = corners[:, 0, Z] - np.interp(frame_xs, *keel.T)
+        z = np.interp(xs, *keel.T)
+        z += np.interp(xs, frame_xs[has_keel], offsets[has_keel])
+
+        heights = corners[:, :, Z] - corners[:, :1, Z]
+        highest = np.maximum(heights[:-1], heights[1:])
+        intervals = np.searchsorted(rows, np.arange(len(xs)), side="right") - 1
+        intervals = np.minimum(intervals, len(highest) - 1)
+        shifts = np.maximum.reduceat(np.abs(z - edges[:, 0, Z]), rows[:-1])
+        reach = np.maximum(4.0 * shifts, 1e-9)[:, None]
+        weights = np.clip(1.0 - highest / reach, 0.0, 1.0)[intervals]
+        weights[xs > last] = 0.0
+        target = z[:, None] + _interpolate(xs, frame_xs, heights)
+        edges[:, :, Z] += weights * (target - edges[:, :, Z])
+        if len(branches) > 1:
+            self._follow_branches(edges, corners, branches)
+
+    def _follow_branches(self, edges, corners, branches):
+        """Let edges follow the center line where that turns back, like at a bulb
+
+        :param edges: Edges between the frames. These are changed
+        :param corners: Points of the frames on the edges
+        :param branches: Parts of the center line
+        """
+        tip = branches[0][-1]
+        for i in range(len(self._frame_xs) - 1):
+            rows = slice(self._frame_rows[i], self._frame_rows[i + 1] + 1)
+            xs = self._xs[rows]
+            has_tip = xs[0] <= tip[0] < xs[-1]
+            for column in range(self._get_side_count()):
+                start, end = corners[i : i + 2, column]
+                edge = edges[rows, column]
+                # Edges that meet at the tip, don't touch, so they don't cross either
+                top = tip + [0.0, 1e-3 * self.row_distance * column]
+                if start[Y] == end[Y] == 0.0:
+                    if column == 0 and xs[-1] <= tip[0]:
+                        continue
+                    path = self._get_center_path(branches, start, end)
+                    path[np.all(path == tip, axis=1)] = top
+                    edge[:, Z] = np.interp(xs, *path.T)
+                elif (
+                    has_tip
+                    and end[Y] == 0.0
+                    and self._find_branch(branches, end) is None
+                ):
+                    beyond = xs >= tip[0]
+                    edge[beyond, Y] = 0.0
+                    path = np.array([top, end[[X, Z]]])
+                    edge[beyond, Z] = np.interp(xs[beyond], *path.T)
+
+    def _find_branch(self, branches, point):
+        """Get the part of the center line that a point is on. None when it isn't"""
+        for branch in branches:
+            if branch[0, 0] <= point[X] <= branch[-1, 0]:
+                if abs(np.interp(point[X], *branch.T) - point[Z]) < self.tolerance:
+                    return branch
+        return None
+
+    def _get_center_path(self, branches, start, end):
+        """Get points (x, z) between two points, on the center line where possible"""
+        between = np.empty((0, 2))
+        for point in (start, end):
+            branch = self._find_branch(branches, point)
+            if branch is not None and len(between) == 0:
+                inside = (branch[:, 0] > start[X]) & (branch[:, 0] < end[X])
+                between = branch[inside]
+        return np.concatenate((start[None, [X, Z]], between, end[None, [X, Z]]))
 
     def _get_transom(self, corners):
         """Get sections of the transom and the part of its edge before the first frame
@@ -614,20 +708,28 @@ class Skin:
 
         ts = np.linspace(0, 1, self.segments_end + 1)[1:]
         result = self._get_end(start, slopes, ends)
-        lengths = _get_distances(points)
         for i in range(deck):
+            base, t = start[0], ts[:, None]
+            if start[1, Y] == start[i, Y] == 0.0:
+                # No surface between this edge and the lowest one, like below a stem
+                base = start[i]
+                line = np.insert(self._bottom_line, 1, 0.0, axis=1)
+                if _project(base[None], line)[0][0] > self.tolerance:
+                    result[:-1, i] = (base + (ends[i] - base) * t)[:-1]
+                    continue
             # Follow the center line. The distance to it changes gradually
+            points = np.concatenate((base[None], points[1:]))
+            lengths = _get_distances(points)
             length = lengths[min(stops[i], top)]
             line = np.column_stack(
                 [np.interp(ts * length, lengths, c) for c in points.T]
             )
-            offset = start[i] - start[0]
+            offset = start[i] - base
             change = ends[i] - line[-1] - offset
             slope = (points[1, X] - points[0, X]) / lengths[1] * length
-            tangent = (slopes[i] - slopes[0]) * slope
+            tangent = (slopes[i] - slopes[0]) * slope * (start[i, Y] > 0.0)
             limit = abs(offset[Y]) + abs(change[Y])
             tangent[Y] = np.clip(tangent[Y], -min(offset[Y], limit), limit)
-            t = ts[:, None]
             result[:-1, i] = (
                 line + offset + tangent * t + (change - tangent) * t**2
             )[:-1]
@@ -652,7 +754,11 @@ class Skin:
             return self._sample(line[::-1])[::-1]  # Same points in either direction
         directions = np.diff(line, axis=0) / np.diff(distances)[:, None]
         turns = np.sum(directions[1:] * directions[:-1], axis=1)
-        corners = np.flatnonzero(turns < np.cos(np.radians(20.0))) + 1
+        is_corner = turns < np.cos(np.radians(20.0))
+        # Also where the line reaches the center line
+        is_center = line[:, Y] == 0.0
+        is_corner |= is_center[1:-1] & (is_center[:-2] != is_center[2:])
+        corners = np.flatnonzero(is_corner) + 1
         corners = distances[[0, *corners, len(line) - 1]]
 
         z = line[:, Z, None] - self._heights
@@ -733,6 +839,8 @@ class Skin:
             inside = [_get_points_at(xs, end[i]) for end in ends]
             owners += [None] * len(inside)
             for guide in guides.get(i, ()):
+                if guide.axis == X:
+                    continue
                 inside.append(_get_points_at(xs, guide.line))
                 inside[-1][~guide.is_used(xs)] = np.nan
                 owners.append(guide)
@@ -801,16 +909,18 @@ class Skin:
             forward
         :param edge: Line on the section. Leaves out the part outside of it
         """
-        lines = {Z: [], Y: []}
+        lines = {X: [], Z: [], Y: []}
         for guide in guides:
-            line = self._divide(guide.line)
+            # More points on the center line, as edges of triangles should follow it
+            line = self._divide(guide.line, 0.5 if guide.axis == X else 1.0)
             line = line[guide.is_used(line[:, X])]
             if edge is not None:
                 line = line[line[:, Y] < np.interp(line[:, X], edge[:, X], edge[:, Y])]
             lines[guide.axis].append(line)
-        inside = self._keep_distance(_stack(lines[Z]), boundary, True)
-        others = self._keep_distance(_stack(lines[Y]), boundary, True)
-        inside = np.concatenate((inside, self._keep_distance(others, inside)))
+        inside = self._keep_distance(_stack(lines[X]), boundary, True, 0.2)
+        for axis in (Z, Y):
+            others = self._keep_distance(_stack(lines[axis]), boundary, True)
+            inside = np.concatenate((inside, self._keep_distance(others, inside)))
 
         vertices = np.concatenate((boundary, inside))
         flat = np.column_stack((vertices[:, X], vertices[:, Y:] @ direction))
@@ -925,7 +1035,64 @@ class Skin:
         if axis == Z:
             stops = [point for point in (ends[0], *line, ends[1]) if point is not None]
             _keep_on_center(curve[:, 0], curve[:, 1], np.array(stops))
+            if self._bottom:
+                curve = self._end_on_center(curve, line, crossings.levels[index])
         return curve
+
+    def _end_on_center(self, curve, line, level):
+        """Let a waterline reach the center line where that is between two frames
+
+        :param curve: Points (x, y) on the waterline
+        :param line: Points of the waterline on the frames
+        :param level: Height of the waterline
+        """
+        for point, other in zip(line[:-1], line[1:]):
+            if (point[1] == 0.0) == (other[1] == 0.0):
+                continue
+            start, end = (point, other) if other[1] == 0.0 else (other, point)
+            x = self._find_center(level, start[0], end[0])
+            if x is None:
+                continue
+            first, last = sorted((start[0], end[0]))
+            xs = curve[:, 0]
+            piece = curve[(xs >= first) & (xs <= last) & (xs != end[0])]
+            piece[:, 0] -= start[0]
+            piece[:, 0] *= (x - start[0]) / (end[0] - start[0])
+            piece[:, 0] += start[0]
+            pieces = [piece, [[x, 0.0], [end[0], 0.0]]]
+            if end[0] < start[0]:
+                pieces = [pieces[1][::-1], piece]
+            curve = np.concatenate((curve[xs < first], *pieces, curve[xs > last]))
+        return curve
+
+    def _find_center(self, level, start, end):
+        """Get x position nearest to the start, where the center line is at a height"""
+        x, z = self._bottom_line.T
+        i = np.flatnonzero((z[1:] > level) != (z[:-1] > level))
+        found = x[i] + (x[i + 1] - x[i]) * (level - z[i]) / (z[i + 1] - z[i])
+        found = found[(found > min(start, end)) & (found < max(start, end))]
+        return min(found, key=lambda x: abs(x - start), default=None)
+
+    def _get_center_guides(self, edges, frames, index):
+        """Get parts of the center line on which a section of the surface ends
+
+        :param edges: Points on the first and last edge of the section
+        :param frames: List with for each frame a list with the points of each section
+        :param index: Index of the section
+        """
+        is_center = np.array([np.all(frame[index][:, Y] == 0.0) for frame in frames])
+        line = np.insert(self._bottom_line, 1, 0.0, axis=1)
+        positions = edges[:, 0, X]
+        low, high = (np.interp(line[:, X], positions, edges[:, i, Z]) for i in (0, 1))
+        is_inside = (line[:, Z] > low) & (line[:, Z] < high)
+        guides = []
+        for i in np.flatnonzero(is_center[1:] != is_center[:-1]):
+            first, last = self._frame_xs[i : i + 2]
+            exists = is_inside & (line[:, X] > first) & (line[:, X] < last)
+            for start, stop in _get_runs(exists):
+                part = line[start : stop + 1]
+                guides.append(_Guide(X, part, ([first], [1.0]), (0.0, 2.0)))
+        return guides
 
     def _get_curve(self, line, ends, axis):
         """Get points on a smooth curve through the frames to the ends of the hull
@@ -985,20 +1152,22 @@ class Skin:
         # Beyond the whole curve is a piece with a sudden turn
         return np.column_stack((xs, separate + weight * (whole - separate)))
 
-    def _divide(self, line):
+    def _divide(self, line, factor=1.0):
         """Get points at regular distances on a line, without its ends
 
         :param line: Points. Other values may come after the coordinates
+        :param factor: Distance, relative to that between the rows
         """
         distances = _get_distances(line[:, :3])
-        count = max(1, round(distances[-1] / self.row_distance))
+        count = max(1, round(distances[-1] / (factor * self.row_distance)))
         at = np.linspace(0.0, distances[-1], count + 1)[1:-1]
         return np.column_stack([np.interp(at, distances, c) for c in line.T])
 
-    def _has_distance(self, points, others, is_polygon=False):
+    def _has_distance(self, points, others, is_polygon=False, factor=0.6):
         """Get which points aren't close to other points
 
         :param is_polygon: Whether the other points are the corners of a polygon
+        :param factor: Smallest distance, relative to that between the rows
         """
         if len(points) == 0 or len(others) == 0:
             return np.ones(len(points), dtype=bool)
@@ -1006,10 +1175,10 @@ class Skin:
             ts = np.arange(4)[:, None, None] / 4
             others = others * (1 - ts) + np.roll(others, -1, axis=0) * ts
         distances, _ = cKDTree(others.reshape(-1, 3)).query(points)
-        return distances > 0.6 * self.row_distance
+        return distances > factor * self.row_distance
 
-    def _keep_distance(self, points, others, is_polygon=False):
-        return points[self._has_distance(points, others, is_polygon)]
+    def _keep_distance(self, points, *args):
+        return points[self._has_distance(points, *args)]
 
 
 class _Guide:
@@ -1018,7 +1187,7 @@ class _Guide:
     def __init__(self, axis, line, steepness, limits):
         """Create guide
 
-        :param axis: Axis perpendicular to the curve
+        :param axis: Axis perpendicular to the curve. X for the center line
         :param line: Points on the curve (3D), in order of x position
         :param steepness: Tuple with x positions and the steepness of the surface there
         :param limits: The surface only follows the curve where the steepness is between
@@ -1188,14 +1357,16 @@ def _find_end(edges, start, stop, level, axis):
     :param stop: Row where it isn't any more
     """
     step = 1 if stop > start else -1
+    found = []
     for i in range(edges.shape[1]):
         edge = edges[np.arange(start, stop + step, step), i]
         above = edge[:, axis] > level
         changes = np.flatnonzero(above[1:] != above[:-1])
         if len(changes):
             p1, p2 = edge[changes[0]], edge[changes[0] + 1]
-            return p1 + (p2 - p1) * (level - p1[axis]) / (p2[axis] - p1[axis])
-    return None
+            point = p1 + (p2 - p1) * (level - p1[axis]) / (p2[axis] - p1[axis])
+            found.append((changes[0], point))
+    return min(found, key=lambda item: item[0])[1] if found else None
 
 
 def _project(points, line):
