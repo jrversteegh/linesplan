@@ -142,7 +142,12 @@ class Skin:
             of points, counterclockwise when viewed from the outside
         """
         sections, others = self._get_patches(has_bulwark and bool(self.lines.gunwale))
-        return [*sections.values(), *others]
+        # There is no surface where both sides are on the center line, like between a
+        # bulb and the stem
+        return [
+            (points, triangles[np.any(points[triangles, Y] != 0.0, axis=1)])
+            for points, triangles in (*sections.values(), *others)
+        ]
 
     def get_frame(self, x):
         """Get a frame by cutting the surface
@@ -374,6 +379,8 @@ class Skin:
         edges = np.tensordot(self._lengthwise, corners, axes=1)
         edges[:, :, Y] = np.maximum(edges[:, :, Y], 0.0)
         edges[:, [0, -1], Y] = 0.0
+        for column in range(edges.shape[1]):
+            _keep_on_center(self._xs, edges[:, column, Y], corners[:, column, [X, Y]])
         edges[:, :, Z] += self._get_keel_shift(edges[:, :, Z])
         self._follow_deck(edges)
         slopes = np.tensordot(self._end_slopes, corners, axes=1)
@@ -905,7 +912,11 @@ class Skin:
             elif len(line) > 1 and not is_frame[row]:
                 end = np.array(line.pop(0 if step < 0 else -1))
             ends.append(end)
-        return self._get_curve(line, ends, axis)
+        curve = self._get_curve(line, ends, axis)
+        if axis == Z:
+            stops = [point for point in (ends[0], *line, ends[1]) if point is not None]
+            _keep_on_center(curve[:, 0], curve[:, 1], np.array(stops))
+        return curve
 
     def _get_curve(self, line, ends, axis):
         """Get points on a smooth curve through the frames to the ends of the hull
@@ -1144,6 +1155,20 @@ def _get_runs(exists):
     """Get first and last index of all uninterrupted series"""
     changes = np.flatnonzero(np.diff(np.concatenate(([0], exists.astype(int), [0]))))
     return [(int(i), int(j) - 1) for i, j in zip(changes[::2], changes[1::2])]
+
+
+def _keep_on_center(xs, ys, points):
+    """Keep a curve on the center line between points that are both there
+
+    A smooth curve through the points wouldn't stay there.
+
+    :param xs: X positions on the curve
+    :param ys: Distances to the center line. These are changed
+    :param points: Array with x and y of points on the curve, in order of x position
+    """
+    is_center = points[:, 1] == 0.0
+    for i in np.flatnonzero(is_center[:-1] & is_center[1:]):
+        ys[(xs >= points[i, 0]) & (xs <= points[i + 1, 0])] = 0.0
 
 
 def _find_end(edges, start, stop, level, axis):

@@ -221,6 +221,26 @@ class TestMesh(ClosedMeshTest):
                 volume = get_volume(vertices, faces)
                 self.assertAlmostEqual(1, volume / expected, delta=0.01)
 
+    def test_bulb(self):
+        # The frames at the bow are on the center line between the bulb and the stem
+        lines = Lines()
+        necks = [(1, 1), (0.9, 1), (0.5, 0.6), (0.2, 0.3), (0, 0), (0, 0), (0, 0)]
+        bulbs = [1.5, 1.5, 1.4, 1.2, 1, 0.8, 0.5]
+        for x, ((bottom, top), width) in enumerate(zip(necks, bulbs)):
+            frame = Frame(x=x)
+            height = max(2.5, 0.8 * x - 0.7)
+            frame.splines = [
+                BSpline([[0, 0], [width, 0], [width, 2], [bottom, 2]]),
+                BSpline([[bottom, 2], [top, height]]),
+                BSpline([[top, height], [top + 1, 6]]),
+            ]
+            frame.update_from_splines()
+            lines.frames.append(frame)
+        skin = Skin(lines, row_distance=0.15)
+        skin.get_mesh()  # Fails when the mesh isn't closed
+        for points, triangles in skin.get_patches():
+            self.assertTrue(np.all(points[triangles, 1].max(axis=1) > 0))
+
 
 class TestCut(unittest.TestCase):
 
