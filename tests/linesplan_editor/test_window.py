@@ -14,8 +14,10 @@ for name in ("PySide6", "pyqtgraph", "OpenGL", "appdirs"):
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtTest, QtWidgets
 
+from linesplan.lines import line_distance
 from linesplan_editor import preferences
 from linesplan_editor.action_panel import SIDES, Action
+from linesplan_editor.control import get_control_points
 from linesplan_editor.window import Window
 
 scriptdir = Path(__file__).parent
@@ -195,12 +197,14 @@ class TestActionPanel(WindowTestCase):
             return [
                 Action(
                     "Frame",
+                    "Description",
                     run=lambda: self.runs.append("frame"),
                     is_available=lambda: window._selected is not None,
                     is_enabled=lambda: window._selected > 0,
                 ),
                 Action(
                     "Control point",
+                    "Other description",
                     run=lambda: self.runs.append(window._undo_stack.count()),
                     is_available=is_point_selected,
                 ),
@@ -235,6 +239,7 @@ class TestActionPanel(WindowTestCase):
         window = self.open_window()
         main_view = window._plan_views.main_view
         self.assertEqual({"Frame": False}, self.get_enabled(window))
+        self.assertEqual("Description", self.get_buttons(window)["Frame"].toolTip())
         self.click(window, "Frame")
         self.assertEqual([], self.runs)
         window.select(1)
@@ -308,6 +313,100 @@ class TestActionPanel(WindowTestCase):
                 self.assertTrue(window._side_actions[side].isChecked())
                 self.assertEqual([i == j for j in range(4)], get_side())
         window.close()
+
+
+class TestActions(WindowTestCase):
+
+    def setUp(self):
+        super().setUp()
+        self.window = Window()
+        self.window.show()
+        self.window.open_file(scriptdir / "../data/tally_ho.json")
+        self.window.select(20)
+        QtTest.QTest.qWait(50)
+        self.actions = {a.text(): a for a in self.window._action_panel.actions()}
+
+    def tearDown(self):
+        self.window._undo_stack.setClean()
+        self.window.close()
+
+    def move(self, index=5):
+        window = self.window
+        window._on_drag_started()
+        y, z = get_control_points(window._lines.frames[window._selected])[index]
+        window._on_point_dragged(index, y + 0.1, z)
+        window._on_drag_finished()
+
+    def get_state(self):
+        frame = self.window._lines.frames[20]
+        dots = self.window._plan_views.main_view._frame_points_item.data
+        dots = list(zip(dots["x"].tolist(), dots["y"].tolist()))
+        # Frame 20 is on the left
+        self.assertEqual(dots, [(-y, z) for y, z in self.window._point_frames[20].yz])
+        return get_control_points(frame), dots, self.is_enabled()
+
+    def is_enabled(self):
+        enabled = {action.isEnabled() for action in self.actions.values()}
+        self.assertEqual(1, len(enabled))
+        return enabled.pop()
+
+    def test_availability(self):
+        self.assertEqual(["Spline", "Adjust"], list(self.actions))
+        self.assertFalse(self.is_enabled())
+        self.move()
+        self.assertTrue(self.is_enabled())
+        # Only for the frame that was changed
+        self.window.select(21)
+        self.assertFalse(self.is_enabled())
+        self.window.select(20)
+        self.assertTrue(self.is_enabled())
+        self.window.select(None)
+        self.assertFalse(any(a.isVisible() for a in self.actions.values()))
+        self.window.open_file(scriptdir / "../data/tally_ho.json")
+        self.window.select(20)
+        self.assertFalse(self.is_enabled())
+
+    def test_spline(self):
+        states = [self.get_state()]
+        self.move()
+        states.append(self.get_state())
+        self.actions["Spline"].trigger()
+        # The same as before the move
+        self.assertEqual(states[0], self.get_state())
+        self.check_undo([*states, states[0]])
+
+    def test_adjust(self):
+        frame = self.window._lines.frames[20]
+        lines = [frame.yz]
+        states = [self.get_state()]
+        self.move()
+        states.append(self.get_state())
+        lines.append(frame.yz)
+        self.actions["Adjust"].trigger()
+        states.append(self.get_state())
+        self.assertEqual(states[1][0], states[2][0])
+        self.assertNotEqual(states[1][1], states[2][1])
+        self.assertTrue(self.is_enabled())
+        self.actions["Spline"].trigger()
+        states.append(self.get_state())
+        self.assertEqual(states[2][1], states[3][1])
+        self.assertFalse(self.is_enabled())
+        # The shape is that after the move instead of that from the start
+        change = line_distance(*lines)
+        self.assertLess(line_distance(lines[1], frame.yz), 0.1 * change)
+        self.check_undo(states)
+
+    def check_undo(self, states):
+        stack = self.window._undo_stack
+        self.assertEqual(len(states) - 1, stack.count())
+        for state in states[-2::-1]:
+            stack.undo()
+            self.assertEqual(state, self.get_state())
+        for state in states[1:]:
+            # Also selects the frame again
+            self.window.select(None)
+            stack.redo()
+            self.assertEqual(state, self.get_state())
 
 
 if __name__ == "__main__":

@@ -25,6 +25,7 @@ class Action:
     `is_enabled` is only used when the action is available."""
 
     text: str
+    description: str  # Tooltip of the button
     run: Callable[[], None]
     is_available: Callable[[], bool]
     is_enabled: Callable[[], bool] = lambda: True
@@ -41,6 +42,7 @@ class ActionPanel(QtWidgets.QToolBar):
         self._actions = []
         for action in actions:
             button = QtGui.QAction(action.text, self)
+            button.setToolTip(action.description)
             button.triggered.connect(lambda *_, action=action: self._run(action))
             self.addAction(button)
             self._actions.append((action, button))

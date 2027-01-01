@@ -233,14 +233,14 @@ class TestPlanViews(unittest.TestCase):
                     QtTest.QTest.keyClick(self.view, key)
                 self.assertEqual(expected, steps)
 
-    def test_original_points(self):
+    def test_frame_points(self):
         def get_dots():
-            data = self.view._original_points.data
+            data = self.view._frame_points_item.data
             return list(zip(data["x"].tolist(), data["y"].tolist()))
 
         self.assertEqual([], get_dots())
-        originals = [[0, 0], [1.5, 0.5], [1.9, 3]]
-        self.views.select(0, get_control_points(self.lines.frames[0]), originals)
+        frame_points = [[0, 0], [1.5, 0.5], [1.9, 3]]
+        self.views.select(0, get_control_points(self.lines.frames[0]), frame_points)
         self.assertEqual([(0, 0), (-1.5, 0.5), (-1.9, 3)], get_dots())
         # A change of the frame doesn't change them
         self.on_dragged(2, 2, 1.2)
@@ -248,7 +248,7 @@ class TestPlanViews(unittest.TestCase):
         self.views.tiles[1].click()
         self.assertEqual([(0, 0), (0, 0.5), (0, 3)], get_dots())
         for tile in self.views.tiles:
-            self.assertEqual(0, len(tile.view._original_points.data))
+            self.assertEqual(0, len(tile.view._frame_points_item.data))
         # They don't block a click on the frame
         clicked = []
         self.view.frame_clicked.connect(clicked.append)

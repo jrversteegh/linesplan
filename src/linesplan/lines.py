@@ -171,6 +171,31 @@ class BSpline(Object):
         """
         self.points = (np.asarray(self.points) + np.asarray(vector)).tolist()
 
+    def get_nearest(self, points):
+        """Get the nearest point on the spline for each of the points of a line
+
+        :param points: Line (list of points)
+        :return: List of points in their order along the spline
+        """
+        if not len(points):
+            return []
+        spline = interpolate.BSpline(self.knots, np.asarray(self.points), self.degree)
+        spans = np.unique(self.knots)
+        count = (len(spans) - 1) * self.segments + 1
+        ts = np.interp(
+            np.linspace(0, len(spans) - 1, count), np.arange(len(spans)), spans
+        )
+        ts = np.tile(ts, (len(points), 1))
+        points = np.asarray(points, dtype=float)[:, np.newaxis]
+        rows = np.arange(len(points))
+        # Search between the neighbours of the nearest until these are close enough
+        for _ in range(10):
+            nearest = np.linalg.norm(spline(ts) - points, axis=2).argmin(axis=1)
+            starts = ts[rows, np.maximum(nearest - 1, 0)]
+            ends = ts[rows, np.minimum(nearest + 1, ts.shape[1] - 1)]
+            ts = np.linspace(starts, ends, 21, axis=1)
+        return spline(np.sort(ts[:, 10])).tolist()
+
     def to_line(self):
         """Convert to a list of points on the spline"""
         segments = 1 if self.degree == 1 else self.segments

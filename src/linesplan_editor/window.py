@@ -1,13 +1,20 @@
 """Main window of the editor"""
 
+import copy
 from pathlib import Path
 
 from pyqtgraph.Qt import QtCore, QtGui, QtWidgets
 
 from linesplan import Skin, load_lines_plan, save_lines_plan
 
-from .action_panel import SIDES, ActionPanel
-from .control import get_control_points, move_control_point, set_control_points
+from .action_panel import SIDES, Action, ActionPanel
+from .control import (
+    adjust_points,
+    fit_splines,
+    get_control_points,
+    get_point_frame,
+    move_control_point,
+)
 from .hull_view import HullView
 from .plan_view import PlanViews
 from .preferences import get_relative, load_preferences, save_preferences
@@ -21,8 +28,8 @@ ROW_COUNT = 200
 ROW_COUNT_DRAGGING = 80
 
 
-class MoveCommand(QtGui.QUndoCommand):
-    """Move of a control point that can be undone"""
+class EditCommand(QtGui.QUndoCommand):
+    """Change of a frame that can be undone"""
 
     def __init__(self, window, index, before, after):
         super().__init__()
@@ -32,10 +39,10 @@ class MoveCommand(QtGui.QUndoCommand):
         self._after = after
 
     def undo(self):
-        self._window.set_points(self._index, self._before)
+        self._window.set_state(self._index, self._before)
 
     def redo(self):
-        self._window.set_points(self._index, self._after)
+        self._window.set_state(self._index, self._after)
 
 
 class Window(QtWidgets.QMainWindow):
@@ -45,7 +52,9 @@ class Window(QtWidgets.QMainWindow):
         self._lines = None
         self._filename = None
         self._is_fitted = False
-        self._originals = {}
+        self._point_frames = []
+        # Indices of frames that were changed since their splines were fitted
+        self._changed = set()
         self._skin = None
         self._selected = None
         self._before = None
@@ -85,7 +94,29 @@ class Window(QtWidgets.QMainWindow):
 
     def _create_actions(self):
         """Create the actions of the panel in the order in which they are shown"""
-        return []
+
+        def is_available():
+            return self._selected is not None
+
+        def is_enabled():
+            return self._selected in self._changed
+
+        return [
+            Action(
+                "Spline",
+                "Fit the splines to the points again",
+                self._fit_splines,
+                is_available,
+                is_enabled,
+            ),
+            Action(
+                "Adjust",
+                "Move the points to the spline",
+                self._adjust_points,
+                is_available,
+                is_enabled,
+            ),
+        ]
 
     def _set_panel_side(self, side):
         self._panel_side = side
@@ -212,11 +243,7 @@ class Window(QtWidgets.QMainWindow):
             if not lines.frames:
                 raise ValueError("File has no frames")
             to_fit = [frame for frame in lines.frames if not frame.splines]
-            originals = {
-                i: [list(point) for point in frame.yz]
-                for i, frame in enumerate(lines.frames)
-                if not frame.splines
-            }
+            point_frames = [get_point_frame(frame) for frame in lines.frames]
             if len(to_fit) == len(lines.frames):
                 lines.fit_splines()
             else:
@@ -228,7 +255,8 @@ class Window(QtWidgets.QMainWindow):
         self._lines = lines
         self._filename = Path(filename)
         self._is_fitted = bool(to_fit)
-        self._originals = originals
+        self._point_frames = point_frames
+        self._changed = set()
         self._selected = None
         self._undo_stack.clear()
         try:
@@ -287,17 +315,30 @@ class Window(QtWidgets.QMainWindow):
     def select(self, index):
         """Select the frame to edit or, with None, no frame"""
         self._selected = index
-        frame, points = None, []
+        frame, points, frame_points = None, [], []
         if index is not None:
             frame = self._lines.frames[index]
             points = get_control_points(frame)
-        self._plan_views.select(index, points, self._originals.get(index, []))
+            frame_points = self._point_frames[index].yz
+        self._plan_views.select(index, points, frame_points)
         self._hull_view.select(index, frame)
         self._action_panel.refresh()
 
-    def set_points(self, index, points):
-        """Set the control points of a frame"""
-        set_control_points(self._lines.frames[index], points)
+    def _get_state(self):
+        """Get what can be changed of the selected frame"""
+        frame = self._lines.frames[self._selected]
+        points = self._point_frames[self._selected].yz
+        return copy.deepcopy((frame.splines, points, self._selected in self._changed))
+
+    def set_state(self, index, state):
+        """Set what can be changed of a frame"""
+        frame = self._lines.frames[index]
+        frame.splines, self._point_frames[index].yz, is_changed = copy.deepcopy(state)
+        frame.update_from_splines()
+        if is_changed:
+            self._changed.add(index)
+        else:
+            self._changed.discard(index)
         if index != self._selected:
             self.select(index)
         self._update_views()
@@ -305,20 +346,42 @@ class Window(QtWidgets.QMainWindow):
     def _update_views(self, row_count=ROW_COUNT):
         frame = self._lines.frames[self._selected]
         self._plan_views.update_selected(get_control_points(frame))
+        self._plan_views.main_view.set_frame_points(
+            self._point_frames[self._selected].yz
+        )
         self._hull_view.update_frame(self._selected, frame)
         self._hull_view.update_surface(self._get_patches(row_count))
         self._action_panel.refresh()
 
     def _on_drag_started(self):
-        self._before = get_control_points(self._lines.frames[self._selected])
+        self._before = self._get_state()
 
     def _on_point_dragged(self, index, y, z):
         move_control_point(self._lines.frames[self._selected], index, (y, z))
         self._update_views(ROW_COUNT_DRAGGING)
 
     def _on_drag_finished(self):
-        after = get_control_points(self._lines.frames[self._selected])
-        if after != self._before:
-            self._undo_stack.push(
-                MoveCommand(self, self._selected, self._before, after)
-            )
+        splines, _, _ = self._before
+        points = [s.points for s in self._lines.frames[self._selected].splines]
+        if points != [s.points for s in splines]:
+            self._changed.add(self._selected)
+            self._push_edit(self._before)
+
+    def _push_edit(self, before):
+        """Make the change of the selected frame one that can be undone"""
+        after = self._get_state()
+        self._undo_stack.push(EditCommand(self, self._selected, before, after))
+
+    def _fit_splines(self):
+        """Fit the splines of the selected frame to its points again"""
+        index, before = self._selected, self._get_state()
+        fit_splines(self._lines.frames[index], self._point_frames[index])
+        self._changed.discard(index)
+        self._push_edit(before)
+
+    def _adjust_points(self):
+        """Move the points of the selected frame to its splines"""
+        index, before = self._selected, self._get_state()
+        adjust_points(self._lines.frames[index], self._point_frames[index])
+        self._changed.add(index)
+        self._push_edit(before)

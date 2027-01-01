@@ -79,6 +79,24 @@ class TestBSpline(unittest.TestCase):
     def test_fit_no_length(self):
         self.assertRaises(ValueError, BSpline.fit, [[1, 1], [1, 1]], 4)
 
+    def test_get_nearest(self):
+        spline = BSpline([[0, 0], [1, 0], [2, 1], [2, 2], [2, 3], [1, 4]])
+        curve = interpolate.BSpline(spline.knots, spline.points, spline.degree)
+        ts = np.array([0.1, 0.33, 0.5, 0.8])
+        expected = curve(ts)
+        dy, dz = curve.derivative()(ts).T
+        normals = np.column_stack((-dz, dy)) / np.hypot(dy, dz)[:, np.newaxis]
+        for distance in (0, 0.1, -0.1):
+            points = (expected + distance * normals).tolist()
+            result = spline.get_nearest(points)
+            np.testing.assert_allclose(result, expected, atol=1e-6)
+        # Beyond the ends and in the order of the spline
+        result = spline.get_nearest([[0.5, 5], [-1, 0]])
+        np.testing.assert_allclose(result, [[0, 0], [1, 4]], atol=1e-6)
+        self.assertEqual([], spline.get_nearest([]))
+        line = BSpline([[0, 0], [2, 0]])
+        np.testing.assert_allclose(line.get_nearest([[0.7, 1]]), [[0.7, 0]], atol=1e-6)
+
     def test_invalid(self):
         points = [[0, 0], [1, 0], [2, 1]]
         for args in (

@@ -22,8 +22,12 @@ and drag that or move it with the arrow keys. Another click on the point or the 
 deselects it. The "<" and ">" buttons or page down and page up select the previous and
 next frame. The tiles above this view choose the axis to look along. The view below it
 shows the curvature along the selected frame: above the line where the frame is round
-and below it where the frame is hollow. When the file has no splines yet, small black
-dots show the points to which the splines were fitted.
+and below it where the frame is hollow.
+
+Small black dots show the points of the frame to which its splines were fitted. The
+panel next to the 2D view has two actions for a frame that was changed: "Spline" fits
+the splines to these points again and "Adjust" moves the points to the nearest points on
+the splines. The view menu sets the side on which the panel is.
 
 The editor keeps the sizes of its window and views in `editor.json` in the configuration
 directory of the user, which is `~/.config/linesplan` on Linux.
