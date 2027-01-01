@@ -24,6 +24,9 @@ shows the curvature along the selected frame: above the line where the frame is 
 below it where the frame is hollow. When the file has no splines yet, small black dots show
 the points to which the splines were fitted.
 
+The editor keeps the sizes of its window and views in `editor.json` in the configuration
+directory of the user, which is `~/.config/linesplan` on Linux.
+
 You'll need [poetry](https://python-poetry.org/docs/) to play with the python module
 and the easiest way to get started is then to inspect the demo notebook:
 

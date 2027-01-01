@@ -1,6 +1,6 @@
 import sys
 
-PACKAGES = ("OpenGL", "PySide6", "pyqtgraph")
+PACKAGES = ("OpenGL", "PySide6", "appdirs", "pyqtgraph")
 INSTRUCTION = """\
 The editor needs additional packages: {error}
 

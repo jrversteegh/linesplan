@@ -413,7 +413,7 @@ class PlanViews(QtWidgets.QWidget):
         super().__init__()
         self._lines = None
         self._frame = None
-        self._is_split = False
+        self._heights = [2, 1]
         self.main_view = PlanView(AXES[0])
         self.curvature_view = CurvatureView()
         self.curvature_view.hide()
@@ -439,6 +439,22 @@ class PlanViews(QtWidgets.QWidget):
         layout.addWidget(self._splitter, 1)
         self._views = [self.main_view] + [tile.view for tile in self.tiles]
 
+    def get_heights(self):
+        """Get heights of the main view and the curvature view when that is shown"""
+        if self.curvature_view.isHidden():
+            return self._heights
+        return self._splitter.sizes()
+
+    def set_heights(self, heights):
+        """Set relative heights of the main view and the curvature view"""
+        self._heights = heights
+        # The splitter scales these to the available height
+        self._splitter.setSizes([round(10000 * h / sum(heights)) for h in heights])
+
+    def _hide_curvature(self):
+        self._heights = self.get_heights()
+        self.curvature_view.hide()
+
     def _on_tile_clicked(self, axis):
         self.main_view.set_axis(axis)
         self.main_view.setFocus()  # For the arrow keys
@@ -450,7 +466,7 @@ class PlanViews(QtWidgets.QWidget):
     def set_lines(self, lines):
         """Show another lines plan"""
         self._lines = lines
-        self.curvature_view.hide()
+        self._hide_curvature()
         for view in self._views:
             view.set_lines(lines)
 
@@ -466,15 +482,14 @@ class PlanViews(QtWidgets.QWidget):
             tile.view.select(index, [])
         if index is None:
             self._frame = None
-            self.curvature_view.hide()
+            self._hide_curvature()
             return
         self._frame = self._lines.frames[index]
         self.curvature_view.set_frame(self._frame)
         self.curvature_view.select_point(self.main_view.selected_point)
-        self.curvature_view.show()
-        if not self._is_split:
-            self._is_split = True
-            self._splitter.setSizes([2000, 1000])
+        if self.curvature_view.isHidden():
+            self.curvature_view.show()
+            self.set_heights(self._heights)
 
     def update_selected(self, points):
         """Update the selected frame after a change"""

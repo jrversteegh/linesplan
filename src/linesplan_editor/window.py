@@ -9,6 +9,7 @@ from linesplan import Skin, load_lines_plan, save_lines_plan
 from .control import get_control_points, move_control_point, set_control_points
 from .hull_view import HullView
 from .plan_view import PlanViews
+from .preferences import get_relative, load_preferences, save_preferences
 
 FILE_FILTER = "Lines plan (*.json)"
 
@@ -54,20 +55,41 @@ class Window(QtWidgets.QMainWindow):
         main_view.point_dragged.connect(self._on_point_dragged)
         main_view.drag_finished.connect(self._on_drag_finished)
         self._hull_view = HullView()
-        splitter = QtWidgets.QSplitter()
+        self._splitter = QtWidgets.QSplitter()
         for view in (self._plan_views, self._hull_view):
             view.setMinimumWidth(200)
-            splitter.addWidget(view)
-            splitter.setStretchFactor(splitter.indexOf(view), 1)
-        splitter.setSizes([10000, 10000])  # Equal widths
-        splitter.setChildrenCollapsible(False)
-        self.setCentralWidget(splitter)
+            self._splitter.addWidget(view)
+            self._splitter.setStretchFactor(self._splitter.indexOf(view), 1)
+        self._splitter.setChildrenCollapsible(False)
+        self.setCentralWidget(self._splitter)
 
         self._undo_stack = QtGui.QUndoStack(self)
         self._undo_stack.cleanChanged.connect(self._update_title)
         self._create_menus()
         self._update_title()
-        self.resize(1400, 800)
+        self._apply_preferences()
+
+    def _apply_preferences(self):
+        preferences = load_preferences()
+        size = QtCore.QSize(*map(round, preferences["window_size"]))
+        self.resize(size.boundedTo(self.screen().availableSize()))
+        if preferences["is_maximized"]:
+            self.setWindowState(QtCore.Qt.WindowState.WindowMaximized)
+        widths = preferences["view_widths"]
+        # The splitter scales these to the available width
+        self._splitter.setSizes([round(10000 * w / sum(widths)) for w in widths])
+        self._plan_views.set_heights(preferences["plan_view_heights"])
+
+    def _save_preferences(self):
+        size = self.normalGeometry().size() if self.isMaximized() else self.size()
+        save_preferences(
+            {
+                "window_size": [size.width(), size.height()],
+                "is_maximized": self.isMaximized(),
+                "view_widths": get_relative(self._splitter.sizes()),
+                "plan_view_heights": get_relative(self._plan_views.get_heights()),
+            }
+        )
 
     def _create_menus(self):
         keys = QtGui.QKeySequence.StandardKey
@@ -109,6 +131,8 @@ class Window(QtWidgets.QMainWindow):
 
     def closeEvent(self, event):
         event.setAccepted(self._confirm_discard())
+        if event.isAccepted():
+            self._save_preferences()
 
     def _on_open(self):
         if not self._confirm_discard():

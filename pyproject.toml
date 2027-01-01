@@ -29,9 +29,10 @@ scipy = "^1.13.0"
 pyside6-essentials = { version = "^6.8", optional = true }
 pyqtgraph = { version = ">=0.14,<0.15", optional = true }
 pyopengl = { version = ">=3.1.7", optional = true }
+appdirs = { version = "^1.4.4", optional = true }
 
 [tool.poetry.extras]
-editor = ["pyside6-essentials", "pyqtgraph", "pyopengl"]
+editor = ["pyside6-essentials", "pyqtgraph", "pyopengl", "appdirs"]
 
 [tool.poetry.scripts]
 linesplan-editor = "linesplan_editor.__main__:main"
