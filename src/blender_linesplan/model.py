@@ -27,20 +27,19 @@ class Model:
         scene = bpy.context.scene
         for i, frame in enumerate(self.lines.frames):
             curve = bpy.data.curves.new(name=f"Frame_{i}", type="CURVE")
-            j = 0
             x = frame.x
 
-            def add_spline(c):
-                points = [(y, z) for (y, z) in frame.yz[j : c + 1]]
+            def add_spline(points):
                 spline = curve.splines.new(type="POLY")
                 spline.points.add(len(points) - 1)
                 for k, (y, z) in enumerate(points):
                     spline.points[k].co = x, y, z, 1
-                return c
 
-            for c in frame.chines:
-                j = add_spline(c)
-            add_spline(len(frame))
+            j = 0
+            for c in [*frame.chines, len(frame)]:
+                for points in _split_gaps(frame.yz[j : c + 1]):
+                    add_spline(points)
+                j = c
             curve_obj = bpy.data.objects.new(f"{curve.name}_Object", curve)
             scene.collection.objects.link(curve_obj)
 
@@ -63,6 +62,16 @@ class Model:
         hull = bpy.data.objects.new("Hull", mesh)
         bpy.context.scene.collection.objects.link(hull)
         return hull
+
+
+def _split_gaps(points):
+    """Split part of a frame between points on the center line: there is no hull"""
+    parts = [points[:1]]
+    for previous, point in zip(points, points[1:]):
+        if max(abs(previous[0]), abs(point[0])) < 1e-6:
+            parts.append([])
+        parts[-1].append(point)
+    return [part for part in parts if len(part) > 1]
 
 
 def load_model(filename):

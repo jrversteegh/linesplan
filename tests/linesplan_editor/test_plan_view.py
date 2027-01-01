@@ -343,6 +343,32 @@ class TestPlanViews(unittest.TestCase):
                 has_gap = curve is vertical and tile is self.views.tiles[0]
                 self.assertEqual(has_gap, bool(np.isnan(data[0]).any()))
 
+    def test_gap(self):
+        # There is nothing between two points on the center line
+        self.frame.splines = [
+            BSpline([[0, 0], [1, 1], [0, 2]]),
+            BSpline([[0, 2], [0, 4]]),
+            BSpline([[0, 4], [1, 5]]),
+        ]
+        self.frame.update_from_splines()
+        self.views.set_lines(self.lines)
+        clicked = []
+        self.view.line_clicked.connect(clicked.append)
+        for tile, x in zip(self.views.tiles, (0, 3)):
+            tile.click()
+            path = self.view._curves[3].getPath()
+            heights = [
+                (path.elementAt(i - 1).y, path.elementAt(i).y)
+                for i in range(1, path.elementCount())
+                if path.elementAt(i).isLineTo()
+            ]
+            self.assertEqual((0, 5), (min(heights)[0], max(heights)[1]))
+            self.assertFalse([h for h in heights if h[0] < 3 < h[1]])
+            self.click(x, 3)
+            self.assertEqual([], clicked)
+        self.click(3, 4.5)
+        self.assertEqual([3], clicked)
+
     def test_curvature_view(self):
         view = self.views.curvature_view
         sizes = self.views.splitter.sizes()

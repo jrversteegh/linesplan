@@ -13,6 +13,7 @@ bpy = pytest.importorskip("bpy")
 import bmesh
 
 from blender_linesplan import model, panel
+from linesplan import Frame, Lines
 
 scriptdir = Path(os.path.dirname(os.path.realpath(__file__)))
 
@@ -32,6 +33,25 @@ class TestModel(unittest.TestCase):
         model.save_model(filename)
         with open(filename) as f:
             self.assertEqual(21, len(json.load(f)["frames"]))
+
+
+    def test_gap(self):
+        # There is nothing between two points on the center line
+        lines = Lines()
+        points = [[0, 1], [1, 2], [0, 3], [0, 4], [1, 5], [0, 5]]
+        lines.add_frame(Frame(points, x=2))
+        lines.frames[0].chines = [2, 3, 4]
+        filename = scriptdir / "../output/gap.json"
+        lines.save(filename)
+        for curve in bpy.data.curves:
+            bpy.data.curves.remove(curve)
+        loaded = model.Model(filename)
+        self.assertEqual(points, loaded.lines.frames[0].yz)
+        (curve,) = bpy.data.curves
+        self.assertEqual(
+            [points[0:3], points[3:5], points[4:6]],
+            [[list(p.co[1:3]) for p in spline.points] for spline in curve.splines],
+        )
 
 
 class TestCreateHull(unittest.TestCase):

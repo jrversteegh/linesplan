@@ -357,6 +357,18 @@ class Frame(Chined):
             return self.chines[-1]
         return len(self.yz) - 1
 
+    def get_gaps(self):
+        """Get for each segment between two points whether it's a gap in the frame
+
+        There is no hull between two points on the center line, e.g. between the bulb
+        and the stem. Such a segment only connects the parts of the frame.
+
+        :return: Array of booleans
+        """
+        y = np.array(self.yz, dtype=float).reshape(-1, 2)[:, 0]
+        is_center = np.abs(y) < 1e-6
+        return is_center[:-1] & is_center[1:]
+
     def __len__(self):
         """Number of points in the frame"""
         return len(self.yz)
@@ -1118,7 +1130,8 @@ def plot_frames(
     if title:
         plt.title(title)
     for i, frame in enumerate(frames):
-        a = np.asarray(frame.yz)
+        gaps = np.flatnonzero(frame.get_gaps())
+        a = np.insert(np.array(frame.yz, dtype=float), gaps + 1, np.nan, axis=0)
         plt.plot(a.T[0, :], a.T[1, :], label=str(i))
     if show_legend:
         plt.legend()

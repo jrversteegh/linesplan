@@ -21,6 +21,7 @@ from linesplan.network import Network
 from linesplan_editor import preferences
 from linesplan_editor.action_panel import SIDES, Action, StatusBox
 from linesplan_editor.control import get_control_points
+from linesplan_editor.hull_view import _get_segments
 from linesplan_editor.window import Window
 
 scriptdir = Path(__file__).parent
@@ -40,6 +41,17 @@ class HullView(QtWidgets.QWidget):
 
     def update_surface(self, *_):
         pass
+
+
+class TestHullView(unittest.TestCase):
+
+    def test_gap(self):
+        frame = Frame([[0, 0], [1, 1], [0, 2], [0, 3], [1, 4]], x=5)
+        ends = _get_segments(frame).reshape(-1, 2, 3)
+        self.assertEqual({5}, set(ends[..., 0].ravel()))
+        heights = [tuple(sorted(z)) for z in ends[..., 2].tolist() if z[0] != z[1]]
+        self.assertEqual([(0, 1), (1, 2), (3, 4)], sorted(set(heights)))
+        self.assertEqual(6, len(heights))
 
 
 class WindowTestCase(unittest.TestCase):

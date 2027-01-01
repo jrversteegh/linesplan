@@ -299,9 +299,7 @@ class PlanView(pg.PlotWidget):
         self._points = []
         self._line_points = []
         self._control_points.select(None)
-        self._curves = [
-            pg.PlotCurveItem(pen=LINE_PEN, connect="finite") for _ in self._lines
-        ]
+        self._curves = [pg.PlotCurveItem(pen=LINE_PEN) for _ in self._lines]
         for i, curve in enumerate(self._curves):
             curve.sigClicked.connect(lambda *_, i=i: self._on_line_clicked(i))
         self._end_curves = [pg.PlotCurveItem(pen=END_PEN) for _ in range(4)]
@@ -329,13 +327,15 @@ class PlanView(pg.PlotWidget):
     def update_lines(self, indices):
         """Update the lines with these indices and the ends of the hull after a change"""
         for index in indices:
-            points = self._project(index)
-            if self._axis == "X" and not isinstance(self._lines[index], Frame):
+            line, points, connect = self._lines[index], self._project(index), "finite"
+            if isinstance(line, Frame):
+                connect = np.append(~line.get_gaps(), False)
+            elif self._axis == "X":
                 # On both sides, like the frames. Waterlines cross the center line
-                is_waterline = isinstance(self._lines[index], Waterline)
+                is_waterline = isinstance(line, Waterline)
                 gap = np.full((0 if is_waterline else 1, 2), np.nan)
                 points = np.concatenate((points, gap, points * [-1, 1]))
-            self._curves[index].setData(*points.T)
+            self._curves[index].setData(*points.T, connect=connect)
         for curve, line in zip(self._end_curves, _get_end_lines(self._plan)):
             if self._axis == "X" or line is None:
                 curve.setData([], [])

@@ -3,6 +3,7 @@ import math
 import os
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -23,6 +24,19 @@ class TestLines(unittest.TestCase):
                 obj.add_chine(4)
                 expected = [points[0:3], points[2:5], points[4:6]]
                 self.assertEqual(expected, list(obj.sections()))
+
+
+    def test_gaps(self):
+        # Bulb, center line and bow
+        points = [[0, 1], [1, 2], [0, 3], [0, 4], [0, 5], [1, 6], [0, 6]]
+        frame = Frame(points)
+        gaps = [False, False, True, True, False, False]
+        self.assertEqual(gaps, frame.get_gaps().tolist())
+        self.assertEqual([], Frame().get_gaps().tolist())
+        with mock.patch("linesplan.lines.plt") as plt:
+            plot_frames([frame])
+        (y, _), _ = plt.plot.call_args
+        np.testing.assert_array_equal([0, 1, 0, np.nan, 0, np.nan, 0, 1, 0], y)
 
 
 class TestBSpline(unittest.TestCase):

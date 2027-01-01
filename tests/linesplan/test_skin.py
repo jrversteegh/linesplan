@@ -149,7 +149,9 @@ class TestSkin(unittest.TestCase):
                 # The stem and keel of the Tally Ho are narrower than the row distance
                 if name == "tally_ho":
                     patches = patches[1:]
-                ratios = np.concatenate([get_ratios(*patch) for patch in patches])
+                # The stem of the Grendel Sailer is only 2 mm wide
+                patches = [(p, t[p[t][:, :, 1].max(axis=1) > 2e-3]) for p, t in patches]
+                ratios = np.concatenate([get_ratios(*p) for p in patches if len(p[1])])
                 self.assertLess(np.mean(ratios > 3), 0.005)
                 self.assertLess(ratios.max(), 6)
 

@@ -118,10 +118,14 @@ class HullView(gl.GLViewWidget):
 def _get_segments(line):
     """Get the ends of all segments of a line on both sides of the hull"""
     points = to_3d(line)
-    sides = [points, points * [1, -1, 1]]
-    if isinstance(line, Frame):
-        sides = [np.concatenate((sides[1][::-1], points))]
-    return np.concatenate([np.repeat(side, 2, axis=0)[1:-1] for side in sides])
+    mirrored = points * [1, -1, 1]
+    if not isinstance(line, Frame):
+        sides = [np.repeat(side, 2, axis=0)[1:-1] for side in (points, mirrored)]
+        return np.concatenate(sides)
+    segments = np.repeat(np.concatenate((mirrored[::-1], points)), 2, axis=0)[1:-1]
+    gaps = line.get_gaps()
+    is_gap = np.concatenate((gaps[::-1], [False], gaps))
+    return segments[~np.repeat(is_gap, 2)]
 
 
 def _get_colors(points, triangles):
