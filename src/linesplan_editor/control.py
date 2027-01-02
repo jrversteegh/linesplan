@@ -3,9 +3,13 @@
 Splines share their outer points with their neighbours at the chines. Here, the
 control points of a line are a single list in which a shared point occurs once.
 
-The points and chines of a line with splines are derived from these. The points to which
-the splines are fitted are in a separate curve without splines: the point line.
+In the editor, the points and chines of a line with splines are derived from these, to
+show the splines. The points that define the shape of the line, and to which the splines
+are fitted, are in a separate curve without splines: the point line. Files have the points
+of the point lines.
 """
+
+import copy
 
 import numpy as np
 
@@ -14,6 +18,9 @@ from linesplan.lines import Curve
 
 from .curvature import get_parameters
 from .distribution import distribute_by_curvature, evaluate
+
+# Distance at which a point is on a spline
+TOLERANCE = 1e-6
 
 
 def get_control_points(line):
@@ -59,7 +66,6 @@ def move_control_point(line, index, point):
 
 def get_point_line(line):
     """Create point line from the points of a line. Skips sections without length"""
-    line.update_from_splines()
     result = Curve()
     for section in line.sections():
         if not _has_length(section):
@@ -68,6 +74,29 @@ def get_point_line(line):
             result.chines.append(len(result.points) - 1)
         result.points += [list(p) for p in section[1 if result.points else 0 :]]
     return result
+
+
+def set_points(line, point_line):
+    """Replace the points and chines of a line by those of its point line"""
+    setattr(line, "yz" if isinstance(line, Frame) else "points", point_line.points)
+    line.chines = point_line.chines
+
+
+def has_same_sections(line, point_line):
+    """Check whether there is a spline for each of the sections of the point line"""
+    return len(_get_splines(line)) == len(list(point_line.sections()))
+
+
+def are_splines_fitted(line, point_line):
+    """Check whether the splines are a fit to the points or go through these"""
+    adjusted = copy.copy(point_line)
+    adjust_points(line, adjusted)
+    if np.allclose(adjusted.points, point_line.points, rtol=0.0, atol=TOLERANCE):
+        return True
+    fitted = copy.copy(line)
+    fit_splines(fitted, point_line)
+    points = get_control_points(line), get_control_points(fitted)
+    return np.allclose(*points, rtol=0.0, atol=TOLERANCE)
 
 
 def _has_length(points):

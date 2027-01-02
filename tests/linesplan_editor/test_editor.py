@@ -10,6 +10,7 @@ from linesplan.lines import line_distance
 from linesplan_editor.__main__ import PACKAGES, main
 from linesplan_editor.control import (
     adjust_points,
+    are_splines_fitted,
     fit_splines,
     get_control_points,
     get_point_line,
@@ -83,7 +84,9 @@ class TestPointFrame(unittest.TestCase):
         before = copy.deepcopy(self.frame)
         move_control_point(self.frame, 4, (1.5, 0.1))
         self.assertNotEqual(before.yz, self.frame.yz)
+        self.assertFalse(are_splines_fitted(self.frame, self.point_line))
         fit_splines(self.frame, self.point_line)
+        self.assertTrue(are_splines_fitted(self.frame, self.point_line))
         self.assertEqual(get_control_points(before), get_control_points(self.frame))
         self.assertEqual(before.yz, self.frame.yz)
         self.assertEqual(self.points, self.point_line.points)
@@ -96,6 +99,7 @@ class TestPointFrame(unittest.TestCase):
         before = copy.deepcopy(self.frame)
         adjust_points(self.frame, self.point_line)
         self.assertEqual(before.yz, self.frame.yz)
+        self.assertTrue(are_splines_fitted(self.frame, self.point_line))
         adjusted = self.point_line.points
         self.assertEqual(len(self.points), len(adjusted))
         self.assertEqual([1, 20], self.point_line.chines)

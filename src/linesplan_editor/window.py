@@ -1,5 +1,6 @@
 """Main window of the editor"""
 
+import copy
 from functools import partial
 from pathlib import Path
 
@@ -12,12 +13,15 @@ from .action_panel import SIDES, Action, ActionPanel, Status
 from .add_dialog import AddDialog
 from .control import (
     adjust_points,
+    are_splines_fitted,
     fit_splines,
     get_control_points,
     get_point_line,
+    has_same_sections,
     move_control_point,
     move_points,
     redistribute_points,
+    set_points,
 )
 from .creation import (
     create_frame,
@@ -67,8 +71,7 @@ class Window(QtWidgets.QMainWindow):
         super().__init__()
         self._lines = Lines()
         self._filename = None
-        self._is_fitted = False
-        self._point_lines = {}  # Points to which the splines are fitted, by line
+        self._point_lines = {}  # Points that define the shape of each line
         # Lines that were changed since their splines were fitted
         self._changed = set()
         # Lines with splines that were changed since their points were on these
@@ -316,28 +319,37 @@ class Window(QtWidgets.QMainWindow):
         return str(self._filename.parent) if self._filename else ""
 
     def open_file(self, filename):
-        """Open a lines plan. Fits splines to frames that don't have any"""
+        """Open a lines plan. Fits splines to lines that don't have any"""
         try:
             lines = load_lines_plan(filename)
             network_lines = get_network_lines(lines)
             if not network_lines:
                 raise ValueError("File has no frames")
-            to_fit = [line for line in network_lines if not line.splines]
             point_lines = {line: get_point_line(line) for line in network_lines}
+            for line, point_line in point_lines.items():
+                if not has_same_sections(line, point_line):
+                    line.splines = []
+            to_fit = [line for line in network_lines if not line.splines]
             if all(frame in to_fit for frame in lines.frames):
                 lines.fit_splines()
             for line in to_fit:
                 if not line.splines:
                     line.fit_splines()
+            changed = {
+                line
+                for line, point_line in point_lines.items()
+                if line not in to_fit and not are_splines_fitted(line, point_line)
+            }
+            for line in network_lines:
+                line.update_from_splines()
         except (OSError, ValueError, KeyError, TypeError) as e:
             self._show_error(f"Can't open {filename}:\n{e}")
             return
         self._lines = lines
         self._filename = Path(filename)
-        self._is_fitted = bool(to_fit)
         self._point_lines = point_lines
-        self._changed = set()
-        self._unsynchronized = set()
+        self._changed = changed
+        self._unsynchronized = changed.copy()
         self._undo_stack.clear()
         self._show_lines(is_new=True)
 
@@ -369,15 +381,10 @@ class Window(QtWidgets.QMainWindow):
 
     def save(self):
         """Save to the current file or else to a new one"""
-        if not self._filename:
+        if self._filename:
+            self._save(self._filename)
+        else:
             self.save_as()
-            return
-        if self._is_fitted and not self._confirm(
-            "This file contains measured points. Saving replaces these by points on "
-            "the splines. Replace them?"
-        ):
-            return
-        self._save(self._filename)
 
     def save_as(self):
         """Save to another file"""
@@ -388,13 +395,17 @@ class Window(QtWidgets.QMainWindow):
             self._save(Path(filename))
 
     def _save(self, filename):
+        lines = copy.deepcopy(self._lines)
+        for line, copied in zip(
+            get_network_lines(self._lines), get_network_lines(lines), strict=True
+        ):
+            set_points(copied, self._point_lines[line])
         try:
-            save_lines_plan(self._lines, filename)
+            save_lines_plan(lines, filename)
         except OSError as e:
             self._show_error(f"Can't save {filename}:\n{e}")
             return
         self._filename = filename
-        self._is_fitted = False
         self._undo_stack.setClean()
         self._update_title()
 

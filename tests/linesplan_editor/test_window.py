@@ -15,9 +15,9 @@ for name in ("PySide6", "pyqtgraph", "OpenGL", "appdirs"):
 import pyqtgraph as pg
 from pyqtgraph.Qt import QtCore, QtTest, QtWidgets
 
-from linesplan import Frame
+from linesplan import Frame, load_lines_plan
 from linesplan.lines import Curve, line_distance
-from linesplan.network import Network
+from linesplan.network import Network, get_network_lines
 from linesplan_editor import preferences
 from linesplan_editor.action_panel import SIDES, Action, StatusBox
 from linesplan_editor.control import get_control_points
@@ -625,6 +625,83 @@ class TestActions(WindowTestCase):
             self.window.select(None)
             stack.redo()
             self.assertEqual(state, self.get_state())
+
+
+class TestSave(WindowTestCase):
+    """A file has the points that the editor shows"""
+
+    def setUp(self):
+        super().setUp()
+        self.window = Window()
+        self.window._show_error = self.fail
+        self.filename = self.path.parent.parent / "saved.json"
+        self.original = load_lines_plan(scriptdir / "../data/tally_ho.json")
+        self.original.save(self.filename)
+        self.window.open_file(self.filename)
+
+    def tearDown(self):
+        self.window._undo_stack.setClean()
+        self.window.close()
+
+    def get_points(self):
+        """Get the points that are shown and the control points of each line"""
+        window, result = self.window, []
+        for i, line in enumerate(get_network_lines(window._lines)):
+            window.select(i)
+            points = window._plan_views.main_view._line_points
+            result.append((np.array(points).tolist(), get_control_points(line)))
+        window.select(20)
+        return result
+
+    def reopen(self):
+        """Save and open again"""
+        expected = self.get_points()
+        shown = [frame.yz for frame in self.window._lines.frames]
+        self.window.save()
+        self.assertEqual(shown, [frame.yz for frame in self.window._lines.frames])
+        self.window.open_file(self.filename)
+        self.assertEqual(expected, self.get_points())
+        return load_lines_plan(self.filename)
+
+    def test_measured_points(self):
+        for _ in range(2):
+            saved = self.reopen()
+            for f1, f2 in zip(self.original.frames, saved.frames, strict=True):
+                self.assertEqual((f1.yz, f1.chines), (f2.yz, f2.chines))
+                self.assertEqual(3, len(f2.splines))
+            self.assertEqual(set(), self.window._changed)
+
+    def test_changed_line(self):
+        window = self.window
+        window.add("Z", 1.5, 40)
+        window.select(20)
+        window._on_drag_started()
+        window._on_point_dragged(5, 1.0, 1.0)
+        window._on_drag_finished()
+        saved = self.reopen()
+        self.assertEqual(40, len(saved.waterlines[0]))
+        frame = window._lines.frames[20]
+        self.assertIn(frame, window._changed)
+        self.assertIn(frame, window._unsynchronized)
+        self.assertNotEqual(frame.yz, saved.frames[20].yz)
+        # The points can still move to the splines
+        window._adjust_points()
+        saved = self.reopen()
+        self.assertEqual(len(self.original.frames[20]), len(saved.frames[20]))
+        self.assertNotEqual(self.original.frames[20].yz, saved.frames[20].yz)
+        self.assertNotIn(window._lines.frames[20], window._changed)
+
+    def test_other_sections(self):
+        """Splines that don't belong to the points are replaced"""
+        self.window.save()
+        lines = load_lines_plan(self.filename)
+        frame = lines.frames[20]
+        frame.chines = frame.chines[:1]
+        lines.save(self.filename)
+        self.window.open_file(self.filename)
+        frame = self.window._lines.frames[20]
+        self.assertEqual(2, len(frame.splines))
+        self.assertEqual(frame.yz[-1], lines.frames[20].yz[-1])
 
 
 class TestAdd(WindowTestCase):

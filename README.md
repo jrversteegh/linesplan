@@ -33,7 +33,8 @@ points of the lines that it crosses as little as needed, and then those of the l
 that these cross, so they all keep crossing each other. The center line stays the same.
 The surface follows the frames and, between these, the waterlines and verticals.
 
-Small black dots show the points of the line to which its splines were fitted. The panel
+Small black dots show the points of the line. These define the shape of the hull: the
+splines only help to smooth them. A file contains both, as shown in the editor. The panel
 next to the 2D view has two actions for a line that was changed: "Spline" fits the
 splines to these points again and "Adjust" moves the points to the nearest points on the
 splines. "Redist" moves the points of a line along its splines, so there are more of

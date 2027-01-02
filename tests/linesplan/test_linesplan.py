@@ -327,6 +327,7 @@ class TestCenterLine(unittest.TestCase):
         self.assertEqual(waterline.points, waterline.to_line())
         self.assertEqual([0.0, 0.1], waterline.points[waterline.chines[0]])
         self.lines.add_waterline(waterline)
+        waterline.points[10] = [1.0, 0.5]  # Not on the spline
         filename = scriptdir / "../output/curve_splines.json"
         self.lines.save(filename)
         (loaded,) = load_lines_plan(filename).waterlines
@@ -337,7 +338,7 @@ class TestCenterLine(unittest.TestCase):
             self.assertEqual(s1.knots, s2.knots)
         loaded.scale(2)
         np.testing.assert_allclose(
-            np.array(waterline.points) * [1, 2], loaded.to_line(), atol=1e-9
+            np.array(waterline.to_line()) * [1, 2], loaded.to_line(), atol=1e-9
         )
         waterline.splines[0].points[1] = [0.0, 0.5]
         self.assertRaises(ValueError, waterline.update_from_splines)
@@ -471,15 +472,20 @@ class TestFrameSplines(unittest.TestCase):
         self.lines.close_frames()
         self.assertEqual(3, len(self.frame.splines))
         self.frame.splines = closed[1:2]
+        self.frame.update_from_splines()
+        self.frame.yz[5] = point = [1.7, 0.9]  # Not on the spline
         self.lines.close_frames()
         self.assertEqual(3, len(self.frame.splines))
         self.assertEqual([1, 16], self.frame.chines)
+        self.assertEqual(18, len(self.frame))
+        self.assertEqual(point, self.frame.yz[6])
         self.assertEqual([0, 0], self.frame.yz[0])
         self.assertEqual([0, 3], self.frame.yz[-1])
 
     def test_load_save(self):
         filename = scriptdir / "../output/splines.json"
-        # Points should be updated from the splines on save
+        # The points define the shape, so these don't change with the splines
+        points = copy.deepcopy(self.frame.yz)
         self.frame.splines[1].points[2] = [2.5, 1]
         self.lines.save(filename)
         loaded = load_lines_plan(filename)
@@ -489,7 +495,7 @@ class TestFrameSplines(unittest.TestCase):
             self.assertEqual(f1.chines, f2.chines)
             for s1, s2 in zip(f1.splines, f2.splines, strict=True):
                 self.assertEqual(vars(s1), vars(s2))
-        self.assertNotEqual(loaded.frames[0].yz, loaded.frames[1].yz)
+        self.assertEqual(points, loaded.frames[0].yz)
 
     def test_fit_splines(self):
         lines = load_lines_plan(scriptdir / "../data/tally_ho.json")
@@ -515,6 +521,11 @@ class TestFrameSplines(unittest.TestCase):
         frame.chines = [1, 5]  # Chine at last point gives a section without length
         frame.fit_splines([2, 5])
         self.assertEqual([2, 5], [len(s.points) for s in frame.splines])
+        # Fits to the points instead of the previous splines
+        frame.yz = [[0, 0], [2, 0], [2, 2], [0, 3]]
+        frame.chines = [1]
+        frame.fit_splines()
+        self.assertEqual([2, 0], frame.splines[1].points[0])
         self.assertRaises(ValueError, frame.fit_splines, [2])
         self.assertRaises(ValueError, Frame().fit_splines)
 

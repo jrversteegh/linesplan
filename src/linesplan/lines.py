@@ -246,8 +246,9 @@ class Frame(Chined):
     deckline and then continuing to the ship's centerline. The hull is assumed
     symmetrical, so the frame only contains one side of hull
 
-    A frame can have a list of B-splines, that connect at the chines. When it has
-    splines, these define the frame: points and chines are derived from them."""
+    The points define the frame. It can also have a list of B-splines, that connect at
+    the chines. These only help to smooth the points: `update_from_splines` moves the
+    points to the splines."""
 
     x = 0.0
 
@@ -263,7 +264,7 @@ class Frame(Chined):
         self.splines = []
 
     def update_from_splines(self):
-        """Derive points and chines from the splines, if there are any"""
+        """Replace points and chines by those on the splines, if there are any"""
         if self.splines:
             self.check_splines()
             self.yz, self.chines = _join_splines(self.splines)
@@ -278,7 +279,6 @@ class Frame(Chined):
             section or a single maximum
         :return: List with the largest distance between line and spline per section
         """
-        self.update_from_splines()
         sections = self._sections_to_fit()
         if not sections:
             raise ValueError(f"Frame at x={self.x} has no sections to fit")
@@ -398,9 +398,8 @@ class Curve(Chined):
     Its points are either coordinates or frames. A frame stands for the point where the
     curve crosses that frame, so the curve follows the frame when that changes.
 
-    A curve can have a list of B-splines, that connect at the chines. When it has splines,
-    these define the curve: points and chines are derived from them. Otherwise, it goes
-    through its points."""
+    A curve can have a list of B-splines, that connect at the chines. These help to smooth
+    its points, like those of a frame. Without splines, it goes through its points."""
 
     def __init__(self, points=()):
         """Create curve
@@ -492,7 +491,7 @@ class Curve(Chined):
         return self.splines or [BSpline.through(s) for s in self.sections()]
 
     def update_from_splines(self):
-        """Derive points and chines from the splines, if there are any"""
+        """Replace points and chines by those on the splines, if there are any"""
         if self.splines:
             _check_splines(self.splines, type(self).__name__.lower())
             self.points, self.chines = _join_splines(self.splines)
@@ -824,13 +823,13 @@ class Lines:
         """
         for frame in self.frames:
             if frame.splines:
-                self._close_splines(frame, margin)
-                continue
+                self._close_splines(frame.splines, margin)
 
             if frame.yz[0][0] < margin:
                 frame.yz[0][0] = 0.0
             else:
-                frame.insert(0, [0.0, frame.yz[0][1]])
+                frame.yz.insert(0, [0.0, frame.yz[0][1]])
+                frame.update_chines(0, 1)
                 frame.add_chine(1)
 
             if frame.yz[-1][0] < margin:
@@ -850,8 +849,6 @@ class Lines:
         :return: List with the largest distance between line and spline per section
         """
         if isinstance(counts, int):
-            for frame in self.frames:
-                frame.update_from_splines()
             sizes = [[len(s) for s in f._sections_to_fit()] for f in self.frames]
             counts = [
                 _get_fit_count([size for size in section if size], counts)
@@ -861,19 +858,18 @@ class Lines:
         return [max(section) for section in zip_longest(*distances, fillvalue=0.0)]
 
     @staticmethod
-    def _close_splines(frame, margin):
-        start = frame.splines[0].points[0]
+    def _close_splines(splines, margin):
+        start = splines[0].points[0]
         if start[0] < margin:
             start[0] = 0.0
         else:
-            frame.splines.insert(0, BSpline([[0.0, start[1]], start]))
+            splines.insert(0, BSpline([[0.0, start[1]], start]))
 
-        end = frame.splines[-1].points[-1]
+        end = splines[-1].points[-1]
         if end[0] < margin:
             end[0] = 0.0
         else:
-            frame.splines.append(BSpline([end, [0.0, end[1]]]))
-        frame.update_from_splines()
+            splines.append(BSpline([end, [0.0, end[1]]]))
 
     def scale(self, factor):
         """Scale all frames
@@ -945,7 +941,7 @@ def load_lines_plan(filename):
                 curve = cls(points, c[axis])
                 curve.chines = c["chines"]
                 curve.splines = _load_splines(c)
-                curve.update_from_splines()
+                _check_splines(curve.splines, cls.__name__.lower())
                 getattr(result, name).append(curve)
         if "gunwale" in data:
             gunwale = data["gunwale"]
@@ -1055,7 +1051,6 @@ def _save_reference(point, coordinates, indices):
 
 
 def _save_curve(curve, indices):
-    curve.update_from_splines()
     return {
         "points": [
             _save_reference(point, coordinates, indices)
@@ -1069,7 +1064,7 @@ def _save_curve(curve, indices):
 def save_lines_plan(lines, filename):
     """Save linesplan to file in dedicated format
 
-    Points and chines of frames with splines are updated from the splines first
+    Saves both the points and the splines as they are
 
     :param filename: Filename to save the lines to
     """
@@ -1079,7 +1074,6 @@ def save_lines_plan(lines, filename):
     if has_curves or any(frame.splines for frame in lines.frames):
         data = {"version": FORMAT_VERSION, **data}
     for frame in lines.frames:
-        frame.update_from_splines()
         frame_data = {"x": frame.x, "yz": frame.yz, "chines": frame.chines}
         data["frames"].append({**frame_data, **_save_splines(frame.splines)})
     # Frames that were removed from the lines plan are saved as coordinates
